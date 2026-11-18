@@ -20,6 +20,7 @@
 #![cfg(target_os = "macos")]
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -28,6 +29,7 @@ use std::{fs, io};
 use log::{Level, log, warn};
 use serde::{Deserialize, Serialize};
 
+use crate::cli_resume::{normalize_saved_resume_command, normalized_codex_resume_target};
 use crate::config::ai_resume::AiResumeConfig;
 
 /// Tracked state for a single window.
@@ -124,8 +126,38 @@ impl Session {
     /// other fallback (unreadable file, unsupported version, parse failure) is
     /// logged, because the next save tick overwrites the saved session with
     /// the fresh single-window snapshot.
-    pub fn load() -> Option<Session> {
-        Self::load_from(&Self::file()?)
+    pub fn load(ai_resume: &AiResumeConfig) -> Option<Session> {
+        let mut session = Self::load_from(&Self::file()?)?;
+        session.prepare_resume_commands(ai_resume);
+        Some(session)
+    }
+
+    fn prepare_resume_commands(&mut self, ai_resume: &AiResumeConfig) {
+        let mut codex_targets: HashMap<_, Vec<_>> = HashMap::new();
+        for (index, window) in self.windows.iter_mut().enumerate() {
+            window.resume_command = window
+                .resume_command
+                .as_deref()
+                .and_then(|command| normalize_saved_resume_command(command, ai_resume));
+            if let Some(target) =
+                window.resume_command.as_deref().and_then(normalized_codex_resume_target)
+            {
+                codex_targets.entry(target).or_default().push(index);
+            }
+        }
+
+        // Old snapshots can assign one Codex chat to two different tabs.
+        // Neither label establishes which tab should resume it.
+        let mut skipped = 0;
+        for indices in codex_targets.values().filter(|indices| indices.len() > 1) {
+            skipped += indices.len();
+            for &index in indices {
+                self.windows[index].resume_command = None;
+            }
+        }
+        if skipped > 0 {
+            warn!("Skipped duplicate Codex chat auto-resume in {skipped} tabs");
+        }
     }
 
     fn load_from(file: &Path) -> Option<Session> {
@@ -401,6 +433,47 @@ mod tests {
                 resume_command: None,
             }],
         }
+    }
+
+    #[test]
+    fn restore_skips_ambiguous_codex_chats_but_keeps_the_tabs() {
+        let mut session = fixture_session();
+        let tab = session.windows.pop().unwrap();
+        for (title, command) in [
+            ("Motif", "codex resume 01234567-89ab-cdef-0123-456789abcdef"),
+            (
+                "Alac",
+                "/opt/homebrew/bin/codex --old-flag resume 01234567-89ab-cdef-0123-456789abcdef",
+            ),
+            ("Price", "codex resume unique"),
+            ("Pilot", "codexpilot resume 0123456789ABCDEF0123456789ABCDEF"),
+            ("URN", "codex resume urn:uuid:01234567-89ab-cdef-0123-456789abcdef"),
+            ("Audio", "claude --resume 01234567-89ab-cdef-0123-456789abcdef"),
+            ("Last", "codex resume --last"),
+        ] {
+            session.windows.push(WindowState {
+                tab_title: Some(title.into()),
+                resume_command: Some(command.into()),
+                ..tab.clone()
+            });
+        }
+
+        session.prepare_resume_commands(&AiResumeConfig::default());
+
+        let restored: Vec<_> = session
+            .windows
+            .iter()
+            .map(|tab| (tab.tab_title.as_deref().unwrap(), tab.resume_command.as_deref()))
+            .collect();
+        assert_eq!(restored, [
+            ("Motif", None),
+            ("Alac", None),
+            ("Price", Some("codex resume unique")),
+            ("Pilot", None),
+            ("URN", None),
+            ("Audio", Some("claude --resume 01234567-89ab-cdef-0123-456789abcdef")),
+            ("Last", None),
+        ]);
     }
 
     /// Records captured by [`CaptureLogger`]: level and message.

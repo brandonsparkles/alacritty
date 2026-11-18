@@ -183,7 +183,9 @@ fields while keeping the Codex app name and session ID as the last two items.
 
 Alacritty saves native tab order and each tab's last confirmed custom title.
 Older snapshots can contain incorrect pairs from the shared daemon heuristic.
-Resume the intended chat in the labeled tab to correct those pairs.
+If multiple tabs point to one Codex chat, Alacritty opens those tabs as shells.
+Run `codex resume` in each affected tab and pick its intended chat to restore
+the correct mapping.
 
 ## Troubleshooting
 

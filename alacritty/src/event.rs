@@ -310,7 +310,7 @@ impl Processor {
         let restore = if Self::cli_overrides_restore(&window_options) {
             None
         } else {
-            crate::session::Session::load()
+            crate::session::Session::load(&self.config.ai_resume)
         };
 
         #[cfg(target_os = "macos")]
@@ -325,12 +325,7 @@ impl Processor {
                 let mut iter = session.windows.into_iter();
                 let first = iter.next().unwrap();
                 let mut first_options = window_options.clone();
-                apply_session_overrides(
-                    &mut first_options,
-                    &first,
-                    restore_tabbing_id.as_deref(),
-                    &self.config.ai_resume,
-                );
+                apply_session_overrides(&mut first_options, &first, restore_tabbing_id.as_deref());
                 (first_options, iter.collect::<Vec<_>>(), true)
             },
             _ => (window_options, Vec::new(), false),
@@ -343,21 +338,7 @@ impl Processor {
         #[cfg(target_os = "macos")]
         {
             let restored_resume_count = first_options.restored_resume_command.is_some() as usize
-                + rest
-                    .iter()
-                    .filter(|entry| {
-                        entry
-                            .resume_command
-                            .as_deref()
-                            .and_then(|cmd| {
-                                crate::cli_resume::normalize_saved_resume_command(
-                                    cmd,
-                                    &self.config.ai_resume,
-                                )
-                            })
-                            .is_some()
-                    })
-                    .count();
+                + rest.iter().filter(|entry| entry.resume_command.is_some()).count();
             self.session_restore_pending = rest.len() + restored_resume_count;
         }
 
@@ -393,12 +374,7 @@ impl Processor {
         #[cfg(target_os = "macos")]
         for entry in rest {
             let mut opts = WindowOptions::default();
-            apply_session_overrides(
-                &mut opts,
-                &entry,
-                restore_tabbing_id.as_deref(),
-                &self.config.ai_resume,
-            );
+            apply_session_overrides(&mut opts, &entry, restore_tabbing_id.as_deref());
             let _ = self.proxy.send_event(Event::new(EventType::CreateWindow(opts), None));
         }
 
@@ -1251,7 +1227,6 @@ fn apply_session_overrides(
     opts: &mut WindowOptions,
     entry: &crate::session::WindowState,
     tabbing_id: Option<&str>,
-    ai_resume: &crate::config::ai_resume::AiResumeConfig,
 ) {
     opts.restored_from_session = true;
     if let Some(tabbing_id) = tabbing_id {
@@ -1271,14 +1246,7 @@ fn apply_session_overrides(
     if let Some(position) = entry.position {
         opts.restored_position = Some(position);
     }
-    if let Some(cmd) = entry
-        .resume_command
-        .as_ref()
-        .filter(|c| !c.is_empty())
-        .and_then(|c| crate::cli_resume::normalize_saved_resume_command(c, ai_resume))
-    {
-        opts.restored_resume_command = Some(cmd.clone());
-    }
+    opts.restored_resume_command = entry.resume_command.clone();
 }
 
 #[cfg(target_os = "macos")]

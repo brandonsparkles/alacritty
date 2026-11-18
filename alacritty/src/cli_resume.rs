@@ -601,6 +601,22 @@ fn codex_resume_command(program: &str, session_id: &str, ai_resume: &AiResumeCon
     build_command(program, &ai_resume.codex.flags, ["resume", session_id])
 }
 
+/// CodexPilot can resume upstream Codex UUIDs. Session names are scoped
+/// to each program's session store.
+pub fn normalized_codex_resume_target(command: &str) -> Option<String> {
+    let (program, _) = command.split_once(' ')?;
+    if !matches!(program, "codex" | "codexpilot") {
+        return None;
+    }
+    let (_, id) = command.rsplit_once(" resume ")?;
+    let uuid = id.strip_prefix("urn:uuid:").unwrap_or(id);
+    if is_uuid_segment(uuid, 36) || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        Some(uuid.replace('-', "").to_ascii_lowercase())
+    } else {
+        Some(format!("{program} {id}"))
+    }
+}
+
 /// Upgrade a persisted resume command to the current flag policy.
 ///
 /// Session files outlive the code that wrote them, so replaying the stored
