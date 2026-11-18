@@ -1094,6 +1094,11 @@ impl<T> Dimensions for Term<T> {
 
 #[cfg(target_os = "macos")]
 impl<T: EventListener> Term<T> {
+    /// Current title reported by the terminal program.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     pub fn program_status(&self) -> Option<program_status::ProgramStatus> {
         self.program_status
     }

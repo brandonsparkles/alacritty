@@ -19,9 +19,7 @@
 //! | crt/cor/coc          | `--settings` selects the wrapper               | <flags> --resume <id>`                |
 //! | copilot              | `~/.copilot/logs/process-<ts>-<pid>.log` last  | `copilot <flags> --resume=<id>`       |
 //! |                      | "Registering foreground session: <uuid>" entry |                                       |
-//! | codex / codexpilot   | argv `resume <uuid>`, else the rollout         | `<program> <flags> resume <id>`       |
-//! |                      | `.jsonl` the process (or its managed daemon)   |                                       |
-//! |                      | holds OPEN                                     |                                       |
+//! | codex / codexpilot   | TUI title session ID, rollout fd, or launch id | `<program> <flags> resume <id>`       |
 //! | opencode             | argv `--session <id>`, else the newest         | `ooc <flags> --session <id>`          |
 //! |                      | unclaimed top-level `session_v2` row           |                                       |
 //!
@@ -30,43 +28,22 @@
 //! running binary. `pbi_comm` is truncated to 15 chars and reflects
 //! the symlink target's basename (e.g. claude shows as `"2.1.144"`).
 //!
-//! ## Codex caveat
-//!
-//! codex stores sessions as `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-<ts>-<uuid>.jsonl`
-//! and writes no PID-keyed marker. If codex was started by our restore command,
-//! argv contains `resume <uuid>` and wins; otherwise we read the rollout out of
-//! the process's open-file table.
-//!
-//! We previously joined PID→session by start-time proximity (rollout timestamp
-//! within 10 minutes after `pbi_start_tvsec`, in the process-start date dir).
-//! That silently resolved almost nothing in practice: **resuming a conversation
-//! appends to its ORIGINAL rollout file**, so a session picked from codex's
-//! in-TUI history carries a filename timestamp from the day it was born — days
-//! or weeks before the current process — failing both the date-dir lookup and
-//! the "at or after process start" bound. Only a brand-new conversation that
-//! got its first prompt within 10 minutes of launch ever matched, which is why
-//! a multi-tab restore came back with at most one live codex session.
-//!
-//! We deliberately do not persist `resume --last` because it makes multiple
-//! restored tabs open the same most-recent conversation.
-
+//! A managed Codex app server holds rollouts for multiple clients. Its open
+//! files can confirm a session ID reported by the TUI, but cannot identify
+//! which conversation a particular terminal is showing on their own.
 #![cfg(target_os = "macos")]
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::raw::c_int;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::ai_resume::AiResumeConfig;
 
-/// Session identifiers claimed by sibling windows during the current
-/// save-tick (codex rollout UUIDs and opencode session ids share this set).
-/// Cleared by `begin_save_tick()` from the save worker before each iteration
-/// over windows. Ensures two tabs whose PIDs started in the same second don't
-/// both resolve to the same candidate — the first window to call grabs it,
-/// the second gets the next best unclaimed one.
+/// OpenCode session identifiers claimed by sibling windows in this save tick.
 static CLAIMED_SESSION_IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn claimed_ids() -> &'static Mutex<HashSet<String>> {
@@ -88,8 +65,10 @@ pub fn begin_save_tick() {
 /// → `@github/copilot-darwin-arm64/copilot`). First match wins.
 pub fn resume_command_for(
     shell_pid: c_int,
-    _shell_cwd: &Path,
+    shell_cwd: &Path,
+    codex_session_id: Option<&str>,
     ai_resume: &AiResumeConfig,
+    codex_daemon_paths: &OnceCell<Vec<PathBuf>>,
 ) -> Option<String> {
     /// Bounded BFS depth — avoids runaway traversal into deep subtrees.
     /// Empirically the shell→wrapper→binary chain is depth 2; we allow a
@@ -127,11 +106,13 @@ pub fn resume_command_for(
                         return Some(cmd);
                     }
                 } else if let Some(program) = codex_program_for_binary(path_str) {
-                    if let Some(cmd) = codex_resume(child, _shell_cwd, ai_resume, program) {
+                    if let Some(cmd) =
+                        codex_resume(child, codex_session_id, ai_resume, program, codex_daemon_paths)
+                    {
                         return Some(cmd);
                     }
                 } else if is_opencode_binary(path_str) {
-                    if let Some(cmd) = opencode_resume(child, _shell_cwd, ai_resume) {
+                    if let Some(cmd) = opencode_resume(child, shell_cwd, ai_resume) {
                         return Some(cmd);
                     }
                 }
@@ -577,46 +558,47 @@ fn codex_program_for_binary(p: &str) -> Option<&'static str> {
     None
 }
 
-/// codex doesn't write PID-keyed session metadata anywhere, but it keeps the
-/// rollout `.jsonl` of every session it is serving OPEN:
-///
-///   `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-<iso-ts>-<session-uuid>.jsonl`
-///
-/// So we read the process's open-file table instead of guessing from
-/// timestamps. Returns `None` when no session can be recovered. Replaying
-/// `codex resume --last` is intentionally avoided because it makes multiple
-/// restored tabs collapse into the same newest conversation.
+/// A local Codex TUI can report the displayed thread in its OSC title. Legacy
+/// TUIs without this title can use an unambiguous process-owned rollout or an
+/// explicit launch ID.
 fn codex_resume(
     pid: c_int,
-    cwd: &Path,
+    title_id: Option<&str>,
     ai_resume: &AiResumeConfig,
     program: &str,
+    daemon_paths: &OnceCell<Vec<PathBuf>>,
 ) -> Option<String> {
-    if let Some(uuid) = codex_resume_arg(pid) {
-        return Some(codex_resume_command(program, &uuid, ai_resume));
+    let args = crate::macos::proc::argv(pid)?;
+    let options = args.iter().skip(1).take_while(|arg| arg.as_str() != "--");
+    if options.clone().any(|arg| arg == "--remote" || arg.starts_with("--remote="))
+        || args.get(1).is_some_and(|arg| matches!(arg.as_str(), "app-server" | "exec" | "e"))
+    {
+        return None;
     }
-    if let Some(uuid) = codex_session_for_pid(pid, cwd) {
-        return Some(codex_resume_command(program, &uuid, ai_resume));
+    let mut open_paths = crate::macos::proc::open_file_paths(pid);
+    for child in crate::macos::proc::list_descendants(pid, 2) {
+        if crate::macos::proc::argv(child).is_some_and(|args| {
+            args.get(1).is_some_and(|arg| arg == "app-server")
+                && !args.iter().any(|arg| {
+                    arg == "--managed-daemon" || arg == "--listen" || arg.starts_with("--listen=")
+                })
+        }) {
+            open_paths.extend(crate::macos::proc::open_file_paths(child));
+        }
     }
-    None
+    // Consult the shared pool only to confirm an ID from this terminal.
+    let shared_paths = title_id.map(|_| {
+        daemon_paths.get_or_init(|| {
+            codex_daemon_pid().map(crate::macos::proc::open_file_paths).unwrap_or_default()
+        })
+    });
+    let candidates = open_paths.iter().chain(shared_paths.into_iter().flatten());
+    let id = codex_session_from_open_paths(candidates, &args, title_id)?;
+    Some(codex_resume_command(program, &id, ai_resume))
 }
 
 fn codex_resume_command(program: &str, session_id: &str, ai_resume: &AiResumeConfig) -> String {
     build_command(program, &ai_resume.codex.flags, ["resume", session_id])
-}
-
-fn codex_resume_arg(pid: c_int) -> Option<String> {
-    let args = crate::macos::proc::argv(pid)?;
-    codex_resume_arg_from(&args)
-}
-
-fn codex_resume_arg_from(args: &[String]) -> Option<String> {
-    for pair in args.windows(2) {
-        if pair[0] == "resume" && pair[1] != "--last" && !pair[1].starts_with('-') {
-            return Some(pair[1].clone());
-        }
-    }
-    None
 }
 
 /// Upgrade a persisted resume command to the current flag policy.
@@ -755,23 +737,62 @@ fn codex_resume_id_from_args(args: &[&str]) -> Option<String> {
     None
 }
 
-fn codex_session_for_pid(pid: c_int, cwd: &Path) -> Option<String> {
-    // codex 0.162+ moves rollout fds onto its per-user managed app-server
-    // daemon (`codex app-server --managed-daemon`, PPID 1) — the matched TUI
-    // binary holds none, and the daemon is unreachable through descendants.
-    // Merge (1) the TUI's own fds (pre-0.162), (2) near descendants, and
-    // (3) the daemon's fd table from ~/.codex/app-server-daemon/daemon.pid,
-    // so every layout resolves.
-    let mut open_paths = crate::macos::proc::open_file_paths(pid);
-    for child in crate::macos::proc::list_descendants(pid, 2) {
-        open_paths.extend(crate::macos::proc::open_file_paths(child));
+/// Remove the trailing session ID from the rendered title. Codex 0.170
+/// shortens the UUID to 29 characters and three dots.
+pub fn codex_title_parts(title: &str) -> (&str, Option<&str>) {
+    let Some((label, token)) = title.rsplit_once(" | ") else { return (title, None) };
+    let label = match label {
+        "codex" => "",
+        _ => match label.strip_suffix(" | codex").or_else(|| label.strip_suffix(" codex")) {
+            Some(label) => label,
+            None => return (title, None),
+        },
+    };
+    let id = token.strip_suffix("...").unwrap_or(token);
+    if (token != id && !is_uuid_segment(id, 29)) || (token == id && !is_uuid_segment(id, 36)) {
+        return (title, None);
     }
-    if let Some(daemon) = codex_daemon_pid() {
-        if daemon != pid {
-            open_paths.extend(crate::macos::proc::open_file_paths(daemon));
+    (label, Some(id))
+}
+
+fn is_uuid_segment(id: &str, len: usize) -> bool {
+    id.len() == len
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+fn codex_session_from_open_paths<'a>(
+    open_paths: impl IntoIterator<Item = &'a PathBuf>,
+    args: &[String],
+    title_id: Option<&str>,
+) -> Option<String> {
+    if title_id.is_none()
+        && args.iter().any(|arg| arg.contains("tui.terminal_title=") && arg.contains("session-id"))
+    {
+        // No title yet, or the user has removed the ID from the current title.
+        return None;
+    }
+    let mut session = None;
+    for path in open_paths {
+        let Some(id) = rollout_uuid_from_path(path) else { continue };
+        if title_id.is_some_and(|prefix| !is_uuid_segment(&id, 36) || !id.starts_with(prefix))
+            || !is_user_rollout(path)
+        {
+            continue;
+        }
+        match &session {
+            Some(previous) if previous != &id => return None,
+            _ => session = Some(id),
         }
     }
-    codex_session_from_open_paths(&open_paths, cwd.to_str().unwrap_or(""))
+    // A reported ID wins over startup argv, including before its first rollout write.
+    if session.is_some() || title_id.is_some() {
+        return session;
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    codex_resume_id_from_args(&args)
 }
 
 /// The managed-daemon PID recorded in `~/.codex/app-server-daemon/daemon.pid`.
@@ -806,54 +827,6 @@ fn parse_codex_daemon_pid(raw: &str) -> Option<c_int> {
     Some(pid)
 }
 
-/// Testable inner implementation. Takes the already-collected list of open
-/// file paths so tests can supply fixtures without calling into the kernel.
-///
-/// A busy codex process holds MANY rollouts open at once: one per in-flight
-/// subagent thread plus the user's own conversation. Only the latter is
-/// meaningful to resume, and it is distinguishable — subagent rollouts carry
-/// `payload.source.subagent`, the user session carries `source: "cli"`.
-///
-/// Ranking among surviving candidates is `(cwd match, mtime)`, highest wins.
-/// Unlike the old timestamp matcher, a cwd mismatch only DEMOTES a candidate
-/// rather than rejecting it: the open fd already proves this process owns the
-/// session, so a user who `cd`s before launching codex (making the tab's cwd
-/// differ from the recorded session cwd) should still get their conversation
-/// back. mtime breaks the remaining tie toward the most recently active
-/// conversation, which is the right answer after an in-process `/new`.
-/// Under the daemon layout every tab's rollouts share one fd pool, so with
-/// several concurrently-active tabs the tab↔rollout pairing is a best-effort
-/// claim (recency + the claim set); the pairing becomes exact as soon as the
-/// replayed `resume <uuid>` argv pins it.
-fn codex_session_from_open_paths(open_paths: &[std::path::PathBuf], cwd: &str) -> Option<String> {
-    // IDs already taken by a sibling window in this save-tick are skipped.
-    // Under the daemon layout sibling tabs share one fd pool, so claiming is
-    // what keeps two tabs from persisting the same id.
-    let claimed: HashSet<String> = claimed_ids().lock().map(|g| g.clone()).unwrap_or_default();
-
-    let mut best: Option<((bool, i64), String)> = None;
-    for path in open_paths {
-        let Some(uuid) = rollout_uuid_from_path(path) else { continue };
-        if claimed.contains(&uuid) {
-            continue;
-        }
-        let Some(meta) = rollout_session_meta(path) else { continue };
-        if meta.is_subagent {
-            continue;
-        }
-        let rank = (meta.cwd == cwd, rollout_mtime(path));
-        if best.as_ref().is_none_or(|(best_rank, _)| *best_rank < rank) {
-            best = Some((rank, uuid));
-        }
-    }
-
-    let uuid = best.map(|(_, uuid)| uuid)?;
-    if let Ok(mut g) = claimed_ids().lock() {
-        g.insert(uuid.clone());
-    }
-    Some(uuid)
-}
-
 /// Extract the session UUID from a `rollout-<iso-ts>-<uuid>.jsonl` path.
 /// `None` for any path that isn't a codex rollout.
 fn rollout_uuid_from_path(path: &Path) -> Option<String> {
@@ -863,49 +836,20 @@ fn rollout_uuid_from_path(path: &Path) -> Option<String> {
         return None;
     }
     let fname = path.file_name()?.to_str()?;
-    if !fname.starts_with("rollout-") || !fname.ends_with(".jsonl") {
-        return None;
-    }
     // `rollout-YYYY-MM-DDTHH-MM-SS-<uuid>.jsonl` — 19-char timestamp, then the uuid.
-    let body = &fname["rollout-".len()..fname.len() - ".jsonl".len()];
-    if body.len() <= 20 {
-        return None;
-    }
-    Some(body[20..].to_string())
+    let body = fname.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    body.get(20..).filter(|id| !id.is_empty()).map(str::to_string)
 }
 
-/// Last-modified time in whole seconds, or 0 when unreadable. Used only for
-/// ranking, so a missing value just sorts last.
-fn rollout_mtime(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-struct RolloutMeta {
-    cwd: String,
-    is_subagent: bool,
-}
-
-/// Parse the leading `session_meta` record of a rollout.
-fn rollout_session_meta(path: &Path) -> Option<RolloutMeta> {
-    let f = File::open(path).ok()?;
+fn is_user_rollout(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else { return false };
     let mut line = String::new();
-    BufReader::new(f).read_line(&mut line).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&line).ok()?;
-    let payload = v.get("payload")?;
-    // Subagent rollouts carry `source: {"subagent": {...}}`; user-initiated
-    // sessions carry `source: "cli"`.
-    let is_subagent = payload
-        .get("source")
-        .is_some_and(|source| source.is_object() && source.get("subagent").is_some());
-    Some(RolloutMeta {
-        cwd: payload.get("cwd").and_then(|c| c.as_str()).unwrap_or("").to_string(),
-        is_subagent,
-    })
+    if BufReader::new(f).read_line(&mut line).is_err() {
+        return false;
+    }
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else { return false };
+    record.get("type").and_then(|kind| kind.as_str()) == Some("session_meta")
+        && record.pointer("/payload/source").and_then(|source| source.get("subagent")).is_none()
 }
 
 // ---------- opencode ----------
@@ -929,7 +873,7 @@ fn is_opencode_binary(p: &str) -> bool {
 /// must still resolve.
 ///
 /// The fallback ranks `(time_suspended IS NULL (open), directory == cwd,
-/// time_updated)` and shares the per-tick claim set with codex so sibling tabs
+/// time_updated)` and uses a per-tick claim set so sibling tabs
 /// never persist the same id. Without an argv id the mapping between tabs and
 /// sessions is a best-effort guess — once replayed through `ooc --session
 /// <id>`, later saves are exact.
@@ -1333,57 +1277,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_codex_daemon_pid_validates_identity() {
-        // Fresh record, no identity block: pid accepted.
-        assert_eq!(parse_codex_daemon_pid(r#"{"pid":3135}"#), Some(3135));
-        // Identity mismatch (startSeconds cannot match any live process start
-        // of a PID that does not exist): rejected, stale file never trusted.
-        let stale = r#"{"pid":4000000000,"processIdentity":{"startSeconds":1}}"#;
-        assert_eq!(parse_codex_daemon_pid(stale), None);
-        let out_of_range = r#"{"pid":4000000000,"processIdentity":{"startSeconds":1791661164}}"#;
-        assert_eq!(parse_codex_daemon_pid(out_of_range), None);
-        assert_eq!(parse_codex_daemon_pid("not json"), None);
-        assert_eq!(parse_codex_daemon_pid(r#"{"pid":-1}"#), None);
-    }
-
-    #[test]
-    fn codex_claimed_rollouts_not_returned_twice() {
-        // Daemon-layout shared fd pool: the claim set distributes distinct
-        // rollouts across sibling tabs instead of replaying one id twice.
-        // TempDir removes the directory on drop, so a failing assert or an
-        // unwrap panic below does not leak a pid-keyed directory in $TMPDIR.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let date_dir = tmp.path().join(".codex/sessions/2026/10/11");
-        std::fs::create_dir_all(&date_dir).unwrap();
-        let write_rollout = |uuid: &str| {
-            let path = date_dir.join(format!("rollout-2026-10-11T00-00-00-{uuid}.jsonl"));
-            std::fs::write(&path, r#"{"payload":{"cwd":"/work","source":"cli"}}"#).unwrap();
-            // Pin equal mtimes: rollout_mtime is second-granular, so two
-            // immediate writes could straddle a second boundary.
-            let status = std::process::Command::new("/usr/bin/touch")
-                .args(["-t", "202601010000.00", path.to_str().unwrap()])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            path
-        };
-        let first = write_rollout("aaaaaaaa-0000-0000-0000-000000000001");
-        let second = write_rollout("bbbbbbbb-0000-0000-0000-000000000002");
-        let paths = vec![first, second];
-        begin_save_tick();
-        // Equal ranks: the first-listed rollout wins, then the claim advances.
-        assert_eq!(
-            codex_session_from_open_paths(&paths, "/work").as_deref(),
-            Some("aaaaaaaa-0000-0000-0000-000000000001")
-        );
-        assert_eq!(
-            codex_session_from_open_paths(&paths, "/work").as_deref(),
-            Some("bbbbbbbb-0000-0000-0000-000000000002")
-        );
-        assert_eq!(codex_session_from_open_paths(&paths, "/work"), None);
-    }
-
-    #[test]
     fn resume_commands_use_configured_flags() {
         let mut config = test_ai_resume_config();
         config.codex.flags = vec!["--sandbox".into(), "workspace-write".into()];
@@ -1401,26 +1294,6 @@ mod tests {
             codex_resume_command("codex", "codex-session", &config),
             "codex --config 'model=\"gpt-5 codex\"' resume codex-session"
         );
-    }
-
-    #[test]
-    fn codex_resume_arg_extracts_explicit_session() {
-        let args = vec![
-            "codex".to_string(),
-            "--existing-flag".to_string(),
-            "resume".to_string(),
-            "019e53d4-6f52-7ad1-a5c4-171284c2f248".to_string(),
-        ];
-        assert_eq!(
-            codex_resume_arg_from(&args).as_deref(),
-            Some("019e53d4-6f52-7ad1-a5c4-171284c2f248")
-        );
-    }
-
-    #[test]
-    fn codex_resume_arg_rejects_last_fallback() {
-        let args = vec!["codex".to_string(), "resume".to_string(), "--last".to_string()];
-        assert!(codex_resume_arg_from(&args).is_none());
     }
 
     #[test]
@@ -1688,124 +1561,87 @@ mod tests {
         path
     }
 
-    /// Stamp a file's mtime, so ranking tests don't depend on write order.
-    fn set_mtime(path: &Path, unix_secs: u64) {
-        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_secs)).unwrap();
+    #[test]
+    fn codex_daemon_pid_rejects_a_stale_process_identity() {
+        let pid = std::process::id() as c_int;
+        let started = crate::macos::proc::start_tvsec(pid).unwrap();
+        let record = |seconds| {
+            serde_json::json!({"pid": pid, "processIdentity": {"startSeconds": seconds}}).to_string()
+        };
+        assert_eq!(parse_codex_daemon_pid(&record(started)), Some(pid));
+        assert_eq!(parse_codex_daemon_pid(&record(started - 1)), None);
+        assert_eq!(parse_codex_daemon_pid(r#"{"pid":4000000000}"#), None);
     }
 
     #[test]
-    fn open_rollout_resolves_regardless_of_age() {
-        // The regression this whole path exists for: a resumed conversation's
-        // rollout is dated days before the process, which the old start-time
-        // matcher rejected outright. Held open, it must still resolve.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let cwd = "/Users/x/project";
-        let old = make_rollout(&tmp, "2026/07/11", "2026-07-11T16-36-37", "uuid-old", cwd, false);
-        begin_save_tick();
+    fn codex_title_extracts_id_without_changing_visible_label() {
+        let short_id = "019f9b1e-1076-7d10-941b-136a6";
+        let uuid = "019f9b1e-1076-7d10-941b-136a6d4291ad";
         assert_eq!(
-            codex_session_from_open_paths(&[old], cwd).as_deref(),
-            Some("uuid-old"),
-            "an old-but-open rollout should resolve"
+            codex_title_parts(&format!("Working Project | codex | {short_id}...")),
+            ("Working Project", Some(short_id))
+        );
+        assert_eq!(codex_title_parts(&format!("codex | {uuid}")), ("", Some(uuid)));
+        for title in ["Project | 019f9b1e-1076-7d10-941b-136a6...", "codex | malformed..."] {
+            assert_eq!(codex_title_parts(title), (title, None));
+        }
+    }
+
+    #[test]
+    fn codex_displayed_session_beats_startup_id_and_shared_rollout_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let day = "2026/07/11";
+        let ts = "2026-07-11T16-36-37";
+        let first_id = "019f9b1e-1076-7d10-941b-136a6d4291ad";
+        let second_id = "019f9b1f-1076-7d10-941b-136a6d4291ad";
+        let first = make_rollout(&tmp, day, ts, first_id, "/work", false);
+        let second = make_rollout(&tmp, day, ts, second_id, "/work", false);
+        let args = ["codex", "resume", first_id].map(String::from);
+        let paths = [first, second];
+
+        for id in [second_id, first_id] {
+            assert_eq!(
+                codex_session_from_open_paths(&paths, &args, Some(&id[..29])).as_deref(),
+                Some(id)
+            );
+        }
+        assert_eq!(
+            codex_session_from_open_paths(&paths, &args, Some("019f9b20-1076-7d10-941b-136a6")),
+            None
+        );
+        assert_eq!(codex_session_from_open_paths(&paths, &args, None), None);
+    }
+
+    #[test]
+    fn codex_does_not_resume_when_title_is_missing_or_ambiguous() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let day = "2026/07/11";
+        let ts = "2026-07-11T16-36-37";
+        let first_id = "019f9b1e-1076-7d10-941b-136a6d4291ad";
+        let second_id = "019f9b1e-1076-7d10-941b-136a6d4291ae";
+        let args = ["codex", "-c", "tui.terminal_title=['session-id']", "resume", first_id]
+            .map(String::from);
+        let first = make_rollout(&tmp, day, ts, first_id, "/work", false);
+        let second = make_rollout(&tmp, day, ts, second_id, "/work", false);
+        assert_eq!(codex_session_from_open_paths(std::slice::from_ref(&first), &args, None), None);
+        assert_eq!(
+            codex_session_from_open_paths(&[first.clone(), second], &args, Some(&first_id[..29])),
+            None
+        );
+        let agent = make_rollout(&tmp, day, ts, second_id, "/work", true);
+        assert_eq!(
+            codex_session_from_open_paths(&[agent, first], &args, Some(&first_id[..29])).as_deref(),
+            Some(first_id)
         );
     }
 
     #[test]
-    fn subagent_rollouts_are_ignored() {
-        // Shape taken from a live busy codex: one `cli` session plus a pile of
-        // subagent threads, all held open by the same process.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let cwd = "/Users/x/project";
-        let user = make_rollout(&tmp, "2026/07/25", "2026-07-25T16-12-34", "uuid-user", cwd, false);
-        let sub_a =
-            make_rollout(&tmp, "2026/07/27", "2026-07-27T04-20-32", "uuid-sub-a", cwd, true);
-        let sub_b =
-            make_rollout(&tmp, "2026/07/27", "2026-07-27T11-14-51", "uuid-sub-b", cwd, true);
-        // Subagents are NEWER than the user session — mtime must not save them.
-        set_mtime(&user, 1_000);
-        set_mtime(&sub_a, 9_000);
-        set_mtime(&sub_b, 9_999);
-
-        begin_save_tick();
-        assert_eq!(
-            codex_session_from_open_paths(&[sub_a, user, sub_b], cwd).as_deref(),
-            Some("uuid-user"),
-            "only the user-initiated session should be resumable"
-        );
-    }
-
-    #[test]
-    fn cwd_match_outranks_mtime() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let cwd = "/Users/x/project";
-        let elsewhere =
-            make_rollout(&tmp, "2026/07/25", "2026-07-25T10-00-00", "uuid-other", "/other", false);
-        let here = make_rollout(&tmp, "2026/07/25", "2026-07-25T10-01-00", "uuid-here", cwd, false);
-        set_mtime(&here, 1_000);
-        set_mtime(&elsewhere, 9_000);
-
-        begin_save_tick();
-        assert_eq!(
-            codex_session_from_open_paths(&[elsewhere, here], cwd).as_deref(),
-            Some("uuid-here"),
-            "the session matching the tab's cwd should win despite older mtime"
-        );
-    }
-
-    #[test]
-    fn cwd_mismatch_is_demoted_not_rejected() {
-        // Launching codex after a `cd` leaves the tab cwd differing from the
-        // recorded session cwd. The open fd still proves ownership.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let other =
-            make_rollout(&tmp, "2026/07/25", "2026-07-25T10-00-00", "uuid-other", "/other", false);
-        begin_save_tick();
-        assert_eq!(
-            codex_session_from_open_paths(&[other], "/Users/x/project").as_deref(),
-            Some("uuid-other"),
-            "sole candidate should resolve even when cwd differs"
-        );
-    }
-
-    #[test]
-    fn newest_wins_among_equal_cwd() {
-        // After an in-process `/new`, codex may still hold the prior
-        // conversation open; the active one is the more recently written.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let cwd = "/Users/x/project";
-        let older =
-            make_rollout(&tmp, "2026/07/25", "2026-07-25T10-00-00", "uuid-older", cwd, false);
-        let newer =
-            make_rollout(&tmp, "2026/07/25", "2026-07-25T10-01-00", "uuid-newer", cwd, false);
-        set_mtime(&older, 1_000);
-        set_mtime(&newer, 2_000);
-
-        begin_save_tick();
-        assert_eq!(
-            codex_session_from_open_paths(&[older, newer], cwd).as_deref(),
-            Some("uuid-newer")
-        );
-    }
-
-    #[test]
-    fn claimed_uuid_is_not_returned_twice() {
-        // Two tabs in one save tick must never persist the same session id.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let cwd = "/Users/x/project";
-        let first =
-            make_rollout(&tmp, "2026/07/25", "2026-07-25T10-01-00", "uuid-first", cwd, false);
-        let second =
-            make_rollout(&tmp, "2026/07/25", "2026-07-25T10-02-00", "uuid-second", cwd, false);
-        set_mtime(&first, 2_000);
-        set_mtime(&second, 1_000);
-
-        begin_save_tick();
-        let paths = vec![first, second];
-        let a = codex_session_from_open_paths(&paths, cwd);
-        // No begin_save_tick between tabs — same save tick.
-        let b = codex_session_from_open_paths(&paths, cwd);
-        assert_eq!(a.as_deref(), Some("uuid-first"));
-        assert_eq!(b.as_deref(), Some("uuid-second"), "second tab must not reuse the first id");
+    fn codex_missing_rollout_keeps_explicit_legacy_id_but_never_guesses() {
+        let args = ["codex", "resume", "uuid-legacy"].map(String::from);
+        assert_eq!(codex_session_from_open_paths(&[], &args, None).as_deref(), Some("uuid-legacy"));
+        let args = ["codex", "resume", "--last"].map(String::from);
+        assert_eq!(codex_session_from_open_paths(&[], &args, None), None);
+        assert_eq!(codex_session_from_open_paths(&[], &[], None), None);
     }
 
     #[test]
@@ -1822,11 +1658,12 @@ mod tests {
             crate::macos::proc::tests::spawn_test_executable(&executable, Some(&rollout));
         std::fs::remove_file(&executable).unwrap();
 
-        begin_save_tick();
         let command = resume_command_for(
             std::process::id() as c_int,
             Path::new(cwd),
+            None,
             &test_ai_resume_config(),
+            &OnceCell::new(),
         );
         // Always reap our fixture before asserting, including the regression case.
         child.kill().unwrap();
@@ -1836,9 +1673,8 @@ mod tests {
 
     #[test]
     fn no_open_rollouts_returns_none() {
-        begin_save_tick();
         let unrelated = std::path::PathBuf::from("/usr/lib/libSystem.dylib");
-        assert!(codex_session_from_open_paths(&[unrelated], "/any/cwd").is_none());
-        assert!(codex_session_from_open_paths(&[], "/any/cwd").is_none());
+        assert!(codex_session_from_open_paths(&[unrelated], &[], None).is_none());
+        assert!(codex_session_from_open_paths(&[], &[], None).is_none());
     }
 }

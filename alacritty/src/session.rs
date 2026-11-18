@@ -19,6 +19,7 @@
 
 #![cfg(target_os = "macos")]
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -244,6 +245,8 @@ pub struct WindowSeed {
     pub shell_pid: i32,
     /// User-set tab title override, if any.
     pub tab_title: Option<String>,
+    /// Session identifier reported in the Codex TUI title, possibly shortened.
+    pub codex_session_id: Option<String>,
     /// Window size in physical pixels.
     pub size: Option<(u32, u32)>,
     /// Window position in screen coordinates.
@@ -296,13 +299,19 @@ impl SaveWorker {
 }
 
 fn process_save(request: SaveRequest, last_saved: &mut Option<Session>) {
-    // Every window resolves afresh, retaining the per-tick protection
-    // against sibling windows claiming the same codex rollout.
+    // Every window resolves afresh. OpenCode ranks its fallback candidates
+    // across the whole snapshot.
     crate::cli_resume::begin_save_tick();
-    let session = snapshot(&request, |shell_pid, config| {
-        let working_directory = crate::macos::proc::cwd(shell_pid).ok()?;
-        let resume_command =
-            crate::cli_resume::resume_command_for(shell_pid, &working_directory, config);
+    let codex_daemon_paths = OnceCell::new();
+    let session = snapshot(&request, |seed, config| {
+        let working_directory = crate::macos::proc::cwd(seed.shell_pid).ok()?;
+        let resume_command = crate::cli_resume::resume_command_for(
+            seed.shell_pid,
+            &working_directory,
+            seed.codex_session_id.as_deref(),
+            config,
+            &codex_daemon_paths,
+        );
         Some((working_directory, resume_command))
     });
     persist_snapshot(session, last_saved, Session::save);
@@ -324,13 +333,13 @@ fn persist_snapshot(
 
 fn snapshot(
     request: &SaveRequest,
-    mut resolve: impl FnMut(i32, &AiResumeConfig) -> Option<(PathBuf, Option<String>)>,
+    mut resolve: impl FnMut(&WindowSeed, &AiResumeConfig) -> Option<(PathBuf, Option<String>)>,
 ) -> Session {
     let mut windows = Vec::with_capacity(request.windows.len());
     for seed in &request.windows {
         // A window whose shell is gone is skipped, matching the previous
         // synchronous snapshot behavior.
-        let Some((working_directory, resume_command)) = resolve(seed.shell_pid, &request.ai_resume)
+        let Some((working_directory, resume_command)) = resolve(seed, &request.ai_resume)
         else {
             continue;
         };
@@ -357,6 +366,7 @@ mod tests {
             windows: vec![WindowSeed {
                 shell_pid: 42,
                 tab_title: Some("work".into()),
+                codex_session_id: Some("tab-session".into()),
                 size: Some((800, 600)),
                 position: Some((10, 20)),
             }],
@@ -365,8 +375,9 @@ mod tests {
         // No sleeping: consecutive save requests must observe start,
         // conversation switch, and exit immediately, including cached None.
         for command in [None, Some("claude --resume first"), Some("codex resume second"), None] {
-            let session = snapshot(&request, |pid, _| {
-                assert_eq!(pid, 42);
+            let session = snapshot(&request, |seed, _| {
+                assert_eq!(seed.shell_pid, 42);
+                assert_eq!(seed.codex_session_id.as_deref(), Some("tab-session"));
                 Some((PathBuf::from("/fixture"), command.map(str::to_owned)))
             });
             let window = &session.windows[0];

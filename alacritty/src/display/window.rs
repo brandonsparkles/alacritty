@@ -532,6 +532,21 @@ impl Window {
         self.window.tabbing_identifier()
     }
 
+    /// Group and position in the native tab strip, including user reordering.
+    #[cfg(target_os = "macos")]
+    pub fn session_tab_order(&self) -> (u64, usize) {
+        if let Some(window) = self.ns_window() {
+            if let Some(group) = window.tabGroup() {
+                let tabs = group.windows();
+                let index = tabs.indexOfObjectIdenticalTo(&window);
+                if index < tabs.count() {
+                    return (Retained::as_ptr(&group) as usize as u64, index);
+                }
+            }
+        }
+        (u64::from(self.id()), 0)
+    }
+
     /// Append `other` to this window's native tab group, unless it is
     /// already in it.
     ///

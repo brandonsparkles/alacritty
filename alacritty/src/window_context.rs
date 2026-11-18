@@ -539,9 +539,20 @@ impl WindowContext {
     #[cfg(target_os = "macos")]
     pub fn session_seed(&self) -> crate::session::WindowSeed {
         let inner = self.display.window.inner_size();
+        let tab_title = if self.rename_tab_state.active {
+            self.rename_tab_state.previous_title.clone()
+        } else {
+            self.display.tab_user_title.clone()
+        };
         crate::session::WindowSeed {
             shell_pid: self.shell_pid as i32,
-            tab_title: self.display.tab_user_title.clone(),
+            tab_title,
+            codex_session_id: self
+                .terminal
+                .lock()
+                .title()
+                .and_then(|title| crate::cli_resume::codex_title_parts(title).1)
+                .map(str::to_owned),
             size: Some((inner.width, inner.height)),
             position: self.display.window.outer_position().ok().map(|p| (p.x, p.y)),
         }

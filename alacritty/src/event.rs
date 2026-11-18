@@ -450,7 +450,9 @@ impl Processor {
         }
         self.session_save_skip_since.set(None);
         self.session_save_skip_warned.set(false);
-        let windows: Vec<_> = self.windows.values().map(|wc| wc.session_seed()).collect();
+        let mut contexts: Vec<_> = self.windows.values().collect();
+        contexts.sort_by_cached_key(|wc| wc.display.window.session_tab_order());
+        let windows = contexts.into_iter().map(|wc| wc.session_seed()).collect();
         self.session_save_worker.request(crate::session::SaveRequest {
             windows,
             ai_resume: self.config.ai_resume.clone(),
@@ -2982,7 +2984,8 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                             // label. On other platforms, just set the title.
                             #[cfg(target_os = "macos")]
                             {
-                                self.ctx.display.shell_title = title.clone();
+                                let (label, _) = crate::cli_resume::codex_title_parts(&title);
+                                self.ctx.display.shell_title = label.to_owned();
                                 self.ctx.display.apply_tab_title();
                             }
                             #[cfg(not(target_os = "macos"))]
