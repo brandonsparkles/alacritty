@@ -3,7 +3,7 @@
 use std::mem;
 
 use crate::display::SizeInfo;
-use crate::renderer::{RenderRect, ShaderVersion};
+use crate::renderer::{GlExtensions, RenderRect, ShaderVersion};
 use alacritty_terminal::graphics::{
     ClearSubregion, ColorType, GraphicData, GraphicId, UpdateQueues,
 };
@@ -17,7 +17,6 @@ use crate::{gl, renderer};
 
 use std::cmp;
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
 
 mod draw;
 mod shader;
@@ -99,7 +98,8 @@ pub struct GraphicsRenderer {
 impl GraphicsRenderer {
     pub fn new(shader_version: ShaderVersion) -> Result<GraphicsRenderer, renderer::Error> {
         let program = shader::GraphicsShaderProgram::new(shader_version)?;
-        let clear_texture_ext = check_opengl_extensions(&["GL_ARB_clear_texture"]);
+        let clear_texture_ext = gl::ClearTexSubImage::is_loaded()
+            && GlExtensions::contains_current_context("GL_ARB_clear_texture");
         Ok(GraphicsRenderer { program, graphic_textures: HashMap::default(), clear_texture_ext })
     }
 
@@ -340,35 +340,6 @@ fn ids_to_evict<K: Ord + Copy>(
     }
 
     victims
-}
-
-fn check_opengl_extensions(extensions: &[&str]) -> bool {
-    // Use a HashSet to track extensions needed to be found. When the set is
-    // empty, we know that all extensions are available.
-    let mut needed: HashSet<_> = extensions.iter().collect();
-
-    let mut num_exts = 0;
-    unsafe {
-        gl::GetIntegerv(gl::NUM_EXTENSIONS, &mut num_exts);
-    }
-
-    for index in 0..num_exts as GLuint {
-        let pointer = unsafe { gl::GetStringi(gl::EXTENSIONS, index) };
-        if pointer.is_null() {
-            log::warn!("Can't get OpenGL extension name at index {index} of {num_exts}");
-            return false;
-        }
-
-        let extension = unsafe { CStr::from_ptr(pointer.cast()) };
-        if let Ok(ext) = extension.to_str() {
-            if needed.remove(&ext) && needed.is_empty() {
-                return true;
-            }
-        }
-    }
-
-    log::debug!("Missing OpenGL extensions: {needed:?}");
-    false
 }
 
 #[cfg(test)]

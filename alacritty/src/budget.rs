@@ -19,10 +19,10 @@
 
 #![cfg(target_os = "macos")]
 
-use std::fs;
-use std::io;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fmt, fs, io};
 
 use chrono::{Datelike, Duration, NaiveTime, TimeZone, Timelike};
 use chrono_tz::America::Chicago;
@@ -97,6 +97,20 @@ impl Default for Budget {
             weekly_extension_expires_at: None,
             updated_at: unix_now(),
         }
+    }
+}
+
+// Save retries can run every second. Limit warnings across both save callers.
+fn warn_save_failure(error: fmt::Arguments<'_>) {
+    static LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+    const WARNING_INTERVAL: StdDuration = StdDuration::from_secs(60);
+
+    let mut last_warning = LAST_WARNING.lock().unwrap_or_else(|err| err.into_inner());
+    let now = Instant::now();
+    if last_warning.is_none_or(|last| now.duration_since(last) >= WARNING_INTERVAL) {
+        *last_warning = Some(now);
+        drop(last_warning);
+        warn!("Could not save budget state: {error}");
     }
 }
 
@@ -205,10 +219,16 @@ impl Budget {
     /// never propagated — the budget keeps running on the in-memory
     /// state even if disk writes fail.
     pub fn save(&mut self) {
-        let Some(path) = Self::path() else { return };
+        let Some(path) = Self::path() else {
+            warn_save_failure(format_args!("Home directory unavailable"));
+            return;
+        };
         if let Some(parent) = path.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
-                debug!("Could not create budget dir {}: {err}", parent.display());
+                warn_save_failure(format_args!(
+                    "Could not create budget dir {}: {err}",
+                    parent.display()
+                ));
                 return;
             }
         }
@@ -216,17 +236,21 @@ impl Budget {
         let json = match serde_json::to_string_pretty(self) {
             Ok(s) => s,
             Err(err) => {
-                debug!("Could not serialize budget: {err}");
+                warn_save_failure(format_args!("Could not serialize budget: {err}"));
                 return;
             },
         };
         let tmp = path.with_extension("json.tmp");
         if let Err(err) = fs::write(&tmp, json) {
-            debug!("Could not write {}: {err}", tmp.display());
+            warn_save_failure(format_args!("Could not write {}: {err}", tmp.display()));
             return;
         }
         if let Err(err) = fs::rename(&tmp, &path) {
-            debug!("Could not rename {} -> {}: {err}", tmp.display(), path.display());
+            warn_save_failure(format_args!(
+                "Could not rename {} to {}: {err}",
+                tmp.display(),
+                path.display()
+            ));
             let _ = fs::remove_file(&tmp);
         }
     }

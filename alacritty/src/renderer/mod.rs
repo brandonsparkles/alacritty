@@ -394,32 +394,55 @@ impl GlExtensions {
     ///
     /// This function will lazily load OpenGL extensions.
     fn contains(extension: &str) -> bool {
-        static OPENGL_EXTENSIONS: OnceLock<HashSet<&'static str, RandomState>> = OnceLock::new();
+        static OPENGL_EXTENSIONS: OnceLock<HashSet<String, RandomState>> = OnceLock::new();
 
         OPENGL_EXTENSIONS.get_or_init(Self::load_extensions).contains(extension)
     }
 
+    /// Check the active context without reusing another context's capabilities.
+    fn contains_current_context(extension: &str) -> bool {
+        Self::load_extensions().contains(extension)
+    }
+
     /// Load available OpenGL extensions.
-    fn load_extensions() -> HashSet<&'static str, RandomState> {
+    fn load_extensions() -> HashSet<String, RandomState> {
         unsafe {
-            let extensions = gl::GetString(gl::EXTENSIONS);
-
-            if extensions.is_null() {
-                let mut extensions_number = 0;
-                gl::GetIntegerv(gl::NUM_EXTENSIONS, &mut extensions_number);
-
-                (0..extensions_number as gl::types::GLuint)
-                    .flat_map(|i| {
-                        let extension = CStr::from_ptr(gl::GetStringi(gl::EXTENSIONS, i) as *mut _);
-                        extension.to_str()
-                    })
-                    .collect()
-            } else {
-                match CStr::from_ptr(extensions as *mut _).to_str() {
-                    Ok(ext) => ext.split_whitespace().collect(),
-                    Err(_) => Default::default(),
+            let version = gl::GetString(gl::VERSION);
+            let indexed_extensions = !version.is_null()
+                && CStr::from_ptr(version.cast()).to_str().is_ok_and(|version| {
+                    let number = version.strip_prefix("OpenGL ES ").unwrap_or(version);
+                    number
+                        .split('.')
+                        .next()
+                        .and_then(|major| major.parse::<u32>().ok())
+                        .is_some_and(|major| major >= 3)
+                });
+            if !indexed_extensions {
+                let extensions = gl::GetString(gl::EXTENSIONS);
+                if extensions.is_null() {
+                    return HashSet::default();
                 }
+                return CStr::from_ptr(extensions.cast())
+                    .to_str()
+                    .map(|ext| ext.split_whitespace().map(str::to_owned).collect())
+                    .unwrap_or_default();
             }
+
+            if !gl::GetStringi::is_loaded() {
+                return HashSet::default();
+            }
+
+            let mut extensions_number = 0;
+            gl::GetIntegerv(gl::NUM_EXTENSIONS, &mut extensions_number);
+            (0..extensions_number.max(0) as gl::types::GLuint)
+                .filter_map(|i| {
+                    let extension = gl::GetStringi(gl::EXTENSIONS, i);
+                    if extension.is_null() {
+                        return None;
+                    }
+                    CStr::from_ptr(extension.cast()).to_str().ok().map(str::to_owned)
+                })
+                .collect()
         }
     }
 }
