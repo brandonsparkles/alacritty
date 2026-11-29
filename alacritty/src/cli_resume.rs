@@ -843,8 +843,12 @@ fn parse_codex_daemon_pid(raw: &str) -> Option<c_int> {
     Some(pid)
 }
 
-/// Extract the session UUID from a `rollout-<iso-ts>-<uuid>.jsonl` path.
-/// `None` for any path that isn't a codex rollout.
+/// Extract the stable session UUID from a codex rollout path.
+///
+/// Ordinary rollouts encode one ID (`rollout-<iso-ts>-<uuid>.jsonl`). A
+/// reverted thread appends `_<rollout-id>` after the stable thread ID
+/// (`rollout-<iso-ts>-<thread-id>_<rollout-id>.jsonl`); both are UUIDs and the
+/// stable thread ID comes first. `None` for any path that isn't a codex rollout.
 fn rollout_uuid_from_path(path: &Path) -> Option<String> {
     // Guard on the containing `.codex/sessions` tree so an unrelated file that
     // happens to be named `rollout-…jsonl` can't be mistaken for a session.
@@ -852,9 +856,19 @@ fn rollout_uuid_from_path(path: &Path) -> Option<String> {
         return None;
     }
     let fname = path.file_name()?.to_str()?;
-    // `rollout-YYYY-MM-DDTHH-MM-SS-<uuid>.jsonl` — 19-char timestamp, then the uuid.
+    // `rollout-YYYY-MM-DDTHH-MM-SS-<ids>.jsonl` — 19-char timestamp, then the ids.
     let body = fname.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    body.get(20..).filter(|id| !id.is_empty()).map(str::to_string)
+    let ids = body.get(20..).filter(|id| !id.is_empty())?;
+    // Codex 0.170 names a reverted thread `<thread-id>_<rollout-id>`; validate
+    // both UUIDs and report only the stable thread ID so title matching and
+    // `codex resume <id>` keep working.
+    if let Some((thread_id, rollout_id)) = ids.split_once('_') {
+        if !is_uuid_segment(thread_id, 36) || !is_uuid_segment(rollout_id, 36) {
+            return None;
+        }
+        return Some(thread_id.to_string());
+    }
+    Some(ids.to_string())
 }
 
 fn is_user_rollout(path: &Path) -> bool {
@@ -1546,6 +1560,24 @@ mod tests {
         assert!(rollout_uuid_from_path(&short).is_none());
     }
 
+    #[test]
+    fn rollout_uuid_parses_reverted_thread_path() {
+        // Codex 0.170 names a reverted thread `<thread-id>_<rollout-id>`.
+        // The stable thread ID (first) is the resumable session.
+        let thread_id = "019f9b1e-1076-7d10-941b-136a6d4291ad";
+        let rollout_id = "019f9b1f-1076-7d10-941b-136a6d4291ae";
+        let p = std::path::PathBuf::from(format!(
+            "/Users/x/.codex/sessions/2026/07/25/rollout-2026-07-25T16-11-06-{thread_id}_{rollout_id}.jsonl",
+        ));
+        assert_eq!(rollout_uuid_from_path(&p).as_deref(), Some(thread_id));
+
+        // A malformed rollout half must not be mistaken for a session.
+        let bad = std::path::PathBuf::from(
+            "/Users/x/.codex/sessions/2026/07/25/rollout-2026-07-25T16-11-06-019f9b1e-1076-7d10-941b-136a6d4291ad_not-a-uuid.jsonl",
+        );
+        assert!(rollout_uuid_from_path(&bad).is_none());
+    }
+
     // ── codex_session_from_open_paths ─────────────────────────────────────
 
     /// Write a rollout fixture and return its path.
@@ -1626,6 +1658,23 @@ mod tests {
             None
         );
         assert_eq!(codex_session_from_open_paths(&paths, &args, None), None);
+    }
+
+    #[test]
+    fn codex_reverted_thread_rollout_resumes_stable_thread() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let day = "2026/07/11";
+        let ts = "2026-07-11T16-36-37";
+        let thread_id = "019f9b1e-1076-7d10-941b-136a6d4291ad";
+        let rollout_id = "019f9b1f-1076-7d10-941b-136a6d4291ae";
+        let compound = format!("{thread_id}_{rollout_id}");
+        let path = make_rollout(&tmp, day, ts, &compound, "/work", false);
+        let args = ["codex", "resume", thread_id].map(String::from);
+        assert_eq!(
+            codex_session_from_open_paths(std::slice::from_ref(&path), &args, Some(&thread_id[..29]))
+                .as_deref(),
+            Some(thread_id)
+        );
     }
 
     #[test]
