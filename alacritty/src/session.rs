@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use log::{Level, log, warn};
@@ -309,8 +310,9 @@ impl SaveWorker {
                 // Last snapshot that hit disk; identical snapshots skip
                 // the serialize + write entirely.
                 let mut last_saved: Option<Session> = None;
+                let mut guard = MassExitGuard::default();
                 while let Ok(request) = rx.recv() {
-                    process_save(request, &mut last_saved);
+                    process_save(request, &mut last_saved, &mut guard);
                 }
             },
         );
@@ -330,23 +332,104 @@ impl SaveWorker {
     }
 }
 
-fn process_save(request: SaveRequest, last_saved: &mut Option<Session>) {
+fn process_save(request: SaveRequest, last_saved: &mut Option<Session>, guard: &mut MassExitGuard) {
     // Every window resolves afresh. OpenCode ranks its fallback candidates
-    // across the whole snapshot.
+    // across the whole snapshot, so resolve in request order first, then let
+    // the guard see the whole tick before anything is written.
     crate::cli_resume::begin_save_tick();
     let codex_daemon_paths = OnceCell::new();
-    let session = snapshot(&request, |seed, config| {
-        let working_directory = crate::macos::proc::cwd(seed.shell_pid).ok()?;
+    let mut resolved: HashMap<i32, (PathBuf, Option<String>)> = HashMap::new();
+    for seed in &request.windows {
+        let Ok(working_directory) = crate::macos::proc::cwd(seed.shell_pid) else { continue };
         let resume_command = crate::cli_resume::resume_command_for(
             seed.shell_pid,
             &working_directory,
             seed.codex_session_id.as_deref(),
-            config,
+            &request.ai_resume,
             &codex_daemon_paths,
         );
-        Some((working_directory, resume_command))
-    });
+        resolved.insert(seed.shell_pid, (working_directory, resume_command));
+    }
+    guard.apply(&mut resolved, Instant::now());
+    let session = snapshot(&request, |seed, _| resolved.get(&seed.shell_pid).cloned());
     persist_snapshot(session, last_saved, Session::save);
+}
+
+/// Window in which AI CLIs vanishing from several tabs count as one external
+/// kill rather than the user closing chats one by one.
+const MASS_EXIT_WINDOW: Duration = Duration::from_secs(15);
+
+/// Tabs that must lose their AI CLI inside [`MASS_EXIT_WINDOW`] before the
+/// losses are treated as an external kill.
+const MASS_EXIT_MIN_TABS: usize = 2;
+
+/// Keeps resume commands for tabs whose AI CLI was killed from outside.
+///
+/// A tab's resume command normally follows the live process tree: when the
+/// CLI exits, the next tick saves the bare shell. That is right for a chat the
+/// user closed, but a lockdown app, `killall` or a crashed daemon ends every
+/// chat at once and leaves the tabs as shells. Without this guard the next
+/// tick overwrites the saved chats and a relaunch reopens empty tabs
+/// (2026-12-08: a proctoring browser's `killall` ended 15 chats 13 minutes
+/// before Alacritty quit, and all 15 resume commands were lost).
+///
+/// When at least [`MASS_EXIT_MIN_TABS`] still-open tabs lose their CLI within
+/// [`MASS_EXIT_WINDOW`], each keeps its last resume command until that tab
+/// starts a new AI session or closes. A single exit stays a deliberate close.
+#[derive(Debug, Default)]
+struct MassExitGuard {
+    /// Resume command each shell had on the previous tick (live detection only).
+    previous: HashMap<i32, String>,
+    /// Recent losses not yet promoted: shell pid, lost command, time lost.
+    recent: Vec<(i32, String, Instant)>,
+    /// Shells whose lost command is kept until a new session or tab close.
+    held: HashMap<i32, String>,
+}
+
+impl MassExitGuard {
+    /// Fill `resolved` (shell pid to cwd and live resume command) with held
+    /// commands, after recording this tick's losses. Shells absent from
+    /// `resolved` are closed tabs and drop out of every map.
+    fn apply(&mut self, resolved: &mut HashMap<i32, (PathBuf, Option<String>)>, now: Instant) {
+        self.recent.retain(|(pid, _, at)| {
+            resolved.contains_key(pid) && now.saturating_duration_since(*at) <= MASS_EXIT_WINDOW
+        });
+        self.held.retain(|pid, _| resolved.contains_key(pid));
+
+        for (pid, (_, live)) in resolved.iter() {
+            match (self.previous.get(pid), live) {
+                (Some(lost), None) => self.recent.push((*pid, lost.clone(), now)),
+                (_, Some(_)) => {
+                    // A live session supersedes anything held or pending.
+                    self.held.remove(pid);
+                    self.recent.retain(|(recent_pid, ..)| recent_pid != pid);
+                },
+                (None, None) => (),
+            }
+        }
+
+        if self.recent.len() >= MASS_EXIT_MIN_TABS {
+            warn!(
+                "AI sessions ended in {} tabs within {}s; keeping their resume commands",
+                self.recent.len(),
+                MASS_EXIT_WINDOW.as_secs(),
+            );
+            for (pid, command, _) in self.recent.drain(..) {
+                self.held.insert(pid, command);
+            }
+        }
+
+        self.previous = resolved
+            .iter()
+            .filter_map(|(pid, (_, live))| live.clone().map(|command| (*pid, command)))
+            .collect();
+
+        for (pid, (_, command)) in resolved.iter_mut() {
+            if command.is_none() {
+                *command = self.held.get(pid).cloned();
+            }
+        }
+    }
 }
 
 fn persist_snapshot(
@@ -391,6 +474,96 @@ fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One guard tick: `tabs` are (shell pid, live resume command); returns the
+    /// command each open tab would save.
+    fn guard_tick(
+        guard: &mut MassExitGuard,
+        now: Instant,
+        tabs: &[(i32, Option<&str>)],
+    ) -> Vec<(i32, Option<String>)> {
+        let mut resolved: HashMap<_, _> = tabs
+            .iter()
+            .map(|(pid, live)| (*pid, (PathBuf::from("/fixture"), live.map(str::to_owned))))
+            .collect();
+        guard.apply(&mut resolved, now);
+        let mut saved: Vec<_> =
+            resolved.into_iter().map(|(pid, (_, command))| (pid, command)).collect();
+        saved.sort();
+        saved
+    }
+
+    fn held(pid: i32, command: &str) -> (i32, Option<String>) {
+        (pid, Some(command.to_owned()))
+    }
+
+    #[test]
+    fn mass_exit_keeps_resume_commands_until_a_new_session_or_close() {
+        let mut guard = MassExitGuard::default();
+        let t0 = Instant::now();
+        let live = [(1, Some("claude --resume a")), (2, Some("codex resume b")), (3, None)];
+        guard_tick(&mut guard, t0, &live);
+
+        // Both chats killed in the same tick: both commands survive.
+        let shells = [(1, None), (2, None), (3, None)];
+        let killed = guard_tick(&mut guard, t0 + Duration::from_secs(3), &shells);
+        assert_eq!(killed, [held(1, "claude --resume a"), held(2, "codex resume b"), (3, None)]);
+
+        // Still held long after the kill.
+        let later = guard_tick(&mut guard, t0 + Duration::from_secs(900), &shells);
+        assert_eq!(later, killed);
+
+        // A new session in tab 1 replaces the held command; tab 2 closes.
+        let next = guard_tick(&mut guard, t0 + Duration::from_secs(903), &[
+            (1, Some("claude --resume new")),
+            (3, None),
+        ]);
+        assert_eq!(next, [held(1, "claude --resume new"), (3, None)]);
+
+        // Tab 2's pid coming back (reuse) must not resurrect its old chat.
+        let reused = guard_tick(&mut guard, t0 + Duration::from_secs(906), &[
+            (1, Some("claude --resume new")),
+            (2, None),
+        ]);
+        assert_eq!(reused, [held(1, "claude --resume new"), (2, None)]);
+    }
+
+    #[test]
+    fn mass_exit_spread_over_two_ticks_still_counts() {
+        let mut guard = MassExitGuard::default();
+        let t0 = Instant::now();
+        guard_tick(&mut guard, t0, &[
+            (1, Some("claude --resume a")),
+            (2, Some("claude --resume b")),
+        ]);
+        // Tab 1 dies first: alone it looks deliberate, so it is not held yet.
+        let first = guard_tick(&mut guard, t0 + Duration::from_secs(3), &[
+            (1, None),
+            (2, Some("claude --resume b")),
+        ]);
+        assert_eq!(first, [(1, None), held(2, "claude --resume b")]);
+        // Tab 2 dies on the next tick: both are now held.
+        let second = guard_tick(&mut guard, t0 + Duration::from_secs(6), &[(1, None), (2, None)]);
+        assert_eq!(second, [held(1, "claude --resume a"), held(2, "claude --resume b")]);
+    }
+
+    #[test]
+    fn single_or_spaced_exits_clear_the_resume_command() {
+        let mut guard = MassExitGuard::default();
+        let t0 = Instant::now();
+        guard_tick(&mut guard, t0, &[
+            (1, Some("claude --resume a")),
+            (2, Some("claude --resume b")),
+        ]);
+        let one = guard_tick(&mut guard, t0 + Duration::from_secs(3), &[
+            (1, None),
+            (2, Some("claude --resume b")),
+        ]);
+        assert_eq!(one, [(1, None), held(2, "claude --resume b")]);
+        // Second exit lands outside the window: two deliberate closes.
+        let two = guard_tick(&mut guard, t0 + Duration::from_secs(60), &[(1, None), (2, None)]);
+        assert_eq!(two, [(1, None), (2, None)]);
+    }
 
     #[test]
     fn snapshot_refreshes_resume_under_unchanged_shell_pid_every_request() {
