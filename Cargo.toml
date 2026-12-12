@@ -17,7 +17,7 @@ debug = 1
 incremental = false
 
 [workspace.dependencies]
-toml = "0.9.11"
+toml = "1.2.3"
 toml_edit = "0.24.0"
 
 # TODO: Validation of fix for #6978. Remove before next release and use released `x11-clipboard`.

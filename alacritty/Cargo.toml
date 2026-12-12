@@ -107,7 +107,7 @@ objc2-app-kit = { version = "0.3.1", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
-dirs = "6.0.0"
+dirs = "7.0.0"
 windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
