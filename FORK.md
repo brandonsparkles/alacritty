@@ -476,3 +476,34 @@ additions: file under the user's own fork; do **not** open them against
 [alacritty/alacritty](https://github.com/alacritty/alacritty). For
 upstream-only behavior, restore `/Applications/Alacritty.app/Contents/MacOS/alacritty.orig`
 in place of the patched binary.
+
+## Dependency checks when rebasing
+
+Check the owning target before removing a crate. A macOS build skips both the
+Windows PTY and much of the Linux window setup.
+
+- In `alacritty/build.rs`, `gl_generator` writes OpenGL bindings and
+  `embed-resource` compiles Windows resources. Neither needs an import in main.
+- In `alacritty/src`, `cli.rs` uses `clap` for parsing and `clap_complete` for
+  shell completions. Config discovery uses `dirs` and `xdg`, while `home`
+  resolves user paths for imports and CLI session recovery. Keep `serde_yaml`
+  for legacy inputs, `toml_edit` for migration and `notify` for live reload.
+- Session persistence in `session.rs` uses `serde` and `serde_json`. Session and
+  CLI recovery tests use `tempfile` for isolated fixtures. In `budget.rs`,
+  `chrono` handles time calculations and `chrono-tz` supplies Chicago time.
+- Window events use `winit`, GL contexts use `glutin` and window icon decoding
+  uses `png`. The glyph cache uses `crossfont` for rasterization and `ahash`
+  for lookups. Clipboard access goes through `copypasta`. macOS integration
+  calls Objective-C via `objc2`, with `objc2-app-kit` for native UI and
+  `objc2-foundation` for system types including locale data.
+- In `alacritty_terminal/src`, `term/cell.rs` bounds zero-width characters
+  with `arrayvec`. Graphics cells use `smallvec` for inline storage. Search
+  uses `regex-automata`, cell sizing uses `unicode-width`, terminal modes
+  use `bitflags` and clipboard escape sequences use `base64`.
+- Terminal synchronization uses `parking_lot` and event readiness uses
+  `polling`. Unix TTY setup uses `rustix-openpty` for PTY allocation, `libc`
+  for system calls and `signal-hook` for signal handling. Windows TTY code
+  uses `windows-sys` for native APIs, `miow` for pipes and `piper` to bridge
+  blocking I/O.
+- In `alacritty_config_derive/src`, `syn` parses derive inputs, `proc-macro2`
+  represents token streams and `quote` generates the replacement code.
