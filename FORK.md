@@ -492,8 +492,11 @@ Windows PTY and much of the Linux window setup.
   CLI recovery tests use `tempfile` for isolated fixtures. In `budget.rs`,
   `chrono` handles time calculations and `chrono-tz` supplies Chicago time.
 - Window events use `winit`, GL contexts use `glutin` and window icon decoding
-  uses `png`. The glyph cache uses `crossfont` for rasterization and `ahash`
-  for lookups. Clipboard access goes through `copypasta`. On X11, keep
+  uses `png` to normalize the embedded 16-bit X11 icon to 64 × 64 RGBA8.
+  The glyph cache uses `crossfont` for rasterization and `ahash` for lookups.
+  Keep Crossfont 0.8 while Winit 0.30 uses sctk-adwaita 0.10. Crossfont 0.9
+  requires a different Fontconfig binding and Cargo cannot link both.
+  Clipboard access goes through `copypasta`. On X11, keep
   `x11-clipboard` pinned until a release includes both the selection ownership
   fix (`19ab216`) and the interrupted poll retry (`c94830b`). The latter keeps
   clipboard service running after suspend on FreeBSD. macOS integration

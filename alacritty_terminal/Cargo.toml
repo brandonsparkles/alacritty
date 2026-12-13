@@ -28,8 +28,10 @@ smallvec = { version = "1.13.1", features = ["serde"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 home = "0.5.5"
-libc = "0.2"
 polling = "3.8.0"
+
+[target.'cfg(all(not(windows), not(target_family = "wasm")))'.dependencies]
+libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 rustix-openpty = "0.2.0"
@@ -38,7 +40,7 @@ signal-hook = "0.4.3"
 [target.'cfg(windows)'.dependencies]
 piper = "0.2.1"
 miow = "0.6.0"
-windows-sys = { version = "0.59.0", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_System_Console",
     "Win32_Foundation",
     "Win32_Security",

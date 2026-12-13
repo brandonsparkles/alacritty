@@ -318,10 +318,11 @@ impl Window {
             let mut decoder = Decoder::new(Cursor::new(WINDOW_ICON));
             decoder.set_transformations(png::Transformations::normalize_to_color8());
             let mut reader = decoder.read_info().expect("invalid embedded icon");
-            let mut buf = vec![0; reader.output_buffer_size()];
-            let _ = reader.next_frame(&mut buf);
-            Icon::from_rgba(buf, reader.info().width, reader.info().height)
-                .expect("invalid embedded icon format")
+            let size = reader.output_buffer_size().expect("embedded icon too large");
+            let mut buf = vec![0; size];
+            let frame = reader.next_frame(&mut buf).expect("invalid embedded icon pixels");
+            buf.truncate(frame.buffer_size());
+            Icon::from_rgba(buf, frame.width, frame.height).expect("invalid embedded icon format")
         };
 
         let builder = WinitWindow::default_attributes()
