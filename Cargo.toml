@@ -18,7 +18,7 @@ incremental = false
 
 [workspace.dependencies]
 toml = "1.2.3"
-toml_edit = "0.24.0"
+toml_edit = "0.25.21"
 
 # Keep the selection ownership fix (#6978) and EINTR retry until both ship on crates.io.
 [patch.crates-io]

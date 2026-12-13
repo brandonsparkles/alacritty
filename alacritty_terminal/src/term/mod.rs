@@ -2678,19 +2678,39 @@ mod tests {
     use crate::term::test::TermSize;
     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
 
+    #[derive(Default)]
+    struct Capture(std::cell::RefCell<Vec<Event>>);
+
+    impl EventListener for Capture {
+        fn send_event(&self, event: Event) {
+            self.0.borrow_mut().push(event);
+        }
+    }
+
+    #[test]
+    fn osc52_round_trips_utf8_and_ignores_malformed_base64() {
+        let config = Config { osc52: Osc52::CopyPaste, ..Config::default() };
+        let mut term = Term::new(config, &TermSize::new(80, 24), Capture::default());
+        let mut parser: ansi::Processor = Default::default();
+        let wire = b"\x1b]52;c;!!!!\x07\x1b]52;c;w6k=\x07\x1b]52;c;?\x07";
+        parser.advance(&mut term, wire);
+
+        let events = term.event_proxy.0.borrow();
+        let [
+            Event::ClipboardStore(ClipboardType::Clipboard, text),
+            Event::ClipboardLoad(ClipboardType::Clipboard, reply),
+        ] = events.as_slice()
+        else {
+            panic!("Unexpected OSC 52 events: {events:?}");
+        };
+        assert_eq!(text, "é");
+        assert_eq!(reply(text), "\x1b]52;c;w6k=\x07");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn program_status_replays_parent_and_child_wire_events() {
         use program_status::ProgramStatus::*;
-        use std::cell::RefCell;
-
-        #[derive(Default)]
-        struct Capture(RefCell<Vec<Event>>);
-        impl EventListener for Capture {
-            fn send_event(&self, event: Event) {
-                self.0.borrow_mut().push(event);
-            }
-        }
 
         let mut term = Term::new(Config::default(), &TermSize::new(80, 24), Capture::default());
         let mut parser: ansi::Processor = Default::default();

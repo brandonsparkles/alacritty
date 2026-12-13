@@ -16,7 +16,7 @@ serde = ["dep:serde", "bitflags/serde", "vte/serde"]
 
 [dependencies]
 arrayvec = { version = "0.7.2", features = ["serde"] }
-base64 = "0.22.0"
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 bitflags = "2.4.1"
 log = "0.4"
 parking_lot = "0.12.0"
