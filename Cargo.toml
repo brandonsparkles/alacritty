@@ -20,6 +20,6 @@ incremental = false
 toml = "1.2.3"
 toml_edit = "0.24.0"
 
-# TODO: Validation of fix for #6978. Remove before next release and use released `x11-clipboard`.
+# Keep the selection ownership fix (#6978) and EINTR retry until both ship on crates.io.
 [patch.crates-io]
-x11-clipboard = { git = "https://github.com/quininer/x11-clipboard.git", rev = "19ab2163cf0bd0db607e827a5214571990307866" }
+x11-clipboard = { git = "https://github.com/quininer/x11-clipboard.git", rev = "c94830bc711c306ccaeb18bc65b8f067f79d4c5e" }

@@ -493,7 +493,10 @@ Windows PTY and much of the Linux window setup.
   `chrono` handles time calculations and `chrono-tz` supplies Chicago time.
 - Window events use `winit`, GL contexts use `glutin` and window icon decoding
   uses `png`. The glyph cache uses `crossfont` for rasterization and `ahash`
-  for lookups. Clipboard access goes through `copypasta`. macOS integration
+  for lookups. Clipboard access goes through `copypasta`. On X11, keep
+  `x11-clipboard` pinned until a release includes both the selection ownership
+  fix (`19ab216`) and the interrupted poll retry (`c94830b`). The latter keeps
+  clipboard service running after suspend on FreeBSD. macOS integration
   calls Objective-C via `objc2`, with `objc2-app-kit` for native UI and
   `objc2-foundation` for system types including locale data.
 - In `alacritty_terminal/src`, `term/cell.rs` bounds zero-width characters
