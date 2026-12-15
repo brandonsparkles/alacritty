@@ -65,6 +65,22 @@ impl ConfigMonitor {
         paths
     }
 
+    fn needs_reload(event: &NotifyEvent, paths: &[PathBuf]) -> bool {
+        // Inotify and FSEvents can report lost changes without naming a path.
+        if event.need_rescan() {
+            return true;
+        }
+
+        match event.kind {
+            // Some editors move the old file out of the way before saving.
+            EventKind::Modify(ModifyKind::Name(RenameMode::From | RenameMode::Both)) => false,
+            EventKind::Any | EventKind::Create(_) | EventKind::Modify(_) | EventKind::Other => {
+                event.paths.iter().any(|path| paths.contains(path))
+            },
+            _ => false,
+        }
+    }
+
     pub fn new(paths: Vec<PathBuf>, event_proxy: EventLoopProxy<Event>) -> Option<Self> {
         let primary = paths.first()?.clone();
         let paths = Self::watch_paths(paths);
@@ -113,8 +129,7 @@ impl ConfigMonitor {
             // The current debouncing time.
             let mut debouncing_deadline: Option<Instant> = None;
 
-            // The events accumulated during the debounce period.
-            let mut received_events = Vec::new();
+            let mut reload_pending = false;
 
             loop {
                 // We use `recv_timeout` to debounce the events coming from the watcher and reduce
@@ -132,30 +147,17 @@ impl ConfigMonitor {
                 };
 
                 match event {
-                    Ok(Ok(event)) => match event.kind {
-                        EventKind::Other if event.info() == Some("shutdown") => break,
-                        // Ignore when config file is moved as it's equivalent to deletion.
-                        // Some editors trigger this as they move the file as part of saving.
-                        EventKind::Modify(ModifyKind::Name(
-                            RenameMode::From | RenameMode::Both,
-                        )) => (),
-                        EventKind::Any
-                        | EventKind::Create(_)
-                        | EventKind::Modify(_)
-                        | EventKind::Other => {
-                            received_events.push(event);
-                        },
-                        _ => (),
+                    Ok(Ok(event)) => {
+                        if event.kind == EventKind::Other && event.info() == Some("shutdown") {
+                            break;
+                        }
+                        reload_pending = reload_pending || Self::needs_reload(&event, &paths);
                     },
                     Err(RecvTimeoutError::Timeout) => {
                         // Go back to polling the events.
                         debouncing_deadline = None;
 
-                        if received_events
-                            .drain(..)
-                            .flat_map(|event| event.paths.into_iter())
-                            .any(|path| paths.contains(&path))
-                        {
+                        if std::mem::take(&mut reload_pending) {
                             // Always reload the primary configuration file.
                             let event = Event::new(EventType::ConfigReload(primary.clone()), None);
                             let _ = event_proxy.send_event(event);
@@ -255,6 +257,34 @@ mod tests {
             shutdown_tx: mpsc::channel().0,
             thread: std::thread::spawn(|| ()),
         }
+    }
+
+    #[test]
+    fn pathless_rescan_reloads_config() {
+        let paths = [PathBuf::from("alacritty.toml")];
+        let other = NotifyEvent::new(EventKind::Other);
+        assert!(!ConfigMonitor::needs_reload(&other, &paths));
+
+        let rescan = other.set_flag(notify::event::Flag::Rescan);
+        assert!(ConfigMonitor::needs_reload(&rescan, &paths));
+    }
+
+    #[test]
+    fn regular_events_match_only_watched_paths() {
+        let paths = [PathBuf::from("alacritty.toml"), PathBuf::from("import.toml")];
+        let event = NotifyEvent::new(EventKind::Any).add_path(PathBuf::from("unrelated"));
+        assert!(!ConfigMonitor::needs_reload(&event, &paths));
+        assert!(ConfigMonitor::needs_reload(&event.add_path(paths[1].clone()), &paths));
+    }
+
+    #[test]
+    fn ignore_move_away_unless_events_were_lost() {
+        let paths = [PathBuf::from("alacritty.toml")];
+        let event = NotifyEvent::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(paths[0].clone());
+        assert!(!ConfigMonitor::needs_reload(&event, &paths));
+        let rescan = event.set_flag(notify::event::Flag::Rescan);
+        assert!(ConfigMonitor::needs_reload(&rescan, &paths));
     }
 
     #[test]
