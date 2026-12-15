@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -81,6 +82,26 @@ impl ConfigMonitor {
         }
     }
 
+    // A moved directory takes its nonrecursive watch with it. The replacement
+    // may not exist yet, so its creation cannot wake the old watcher.
+    fn track_displaced(
+        event: &NotifyEvent,
+        parents: &[PathBuf],
+        displaced: &mut HashSet<PathBuf>,
+    ) {
+        if matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_)) {
+            displaced.extend(event.paths.iter().filter(|p| parents.contains(p)).cloned());
+        }
+    }
+
+    fn restored(displaced: &mut HashSet<PathBuf>, paths: &[PathBuf]) -> bool {
+        let before = displaced.len();
+        displaced.retain(|parent| {
+            !paths.iter().any(|p| p.parent() == Some(parent.as_path()) && p.is_file())
+        });
+        displaced.len() < before
+    }
+
     pub fn new(paths: Vec<PathBuf>, event_proxy: EventLoopProxy<Event>) -> Option<Self> {
         let primary = paths.first()?.clone();
         let paths = Self::watch_paths(paths);
@@ -130,6 +151,7 @@ impl ConfigMonitor {
             let mut debouncing_deadline: Option<Instant> = None;
 
             let mut reload_pending = false;
+            let mut displaced = HashSet::new();
 
             loop {
                 // We use `recv_timeout` to debounce the events coming from the watcher and reduce
@@ -139,7 +161,11 @@ impl ConfigMonitor {
                         debouncing_deadline.saturating_duration_since(Instant::now()),
                     ),
                     None => {
-                        let event = rx.recv().map_err(Into::into);
+                        let event = if displaced.is_empty() {
+                            rx.recv().map_err(Into::into)
+                        } else {
+                            rx.recv_timeout(FALLBACK_POLLING_TIMEOUT)
+                        };
                         // Set the debouncing deadline after receiving the event.
                         debouncing_deadline = Some(Instant::now() + DEBOUNCE_DELAY);
                         event
@@ -151,12 +177,17 @@ impl ConfigMonitor {
                         if event.kind == EventKind::Other && event.info() == Some("shutdown") {
                             break;
                         }
+                        Self::track_displaced(&event, &parents, &mut displaced);
                         reload_pending = reload_pending || Self::needs_reload(&event, &paths);
                     },
                     Err(RecvTimeoutError::Timeout) => {
                         // Go back to polling the events.
                         debouncing_deadline = None;
 
+                        if Self::restored(&mut displaced, &paths) {
+                            failed.store(true, Ordering::Relaxed);
+                            reload_pending = true;
+                        }
                         if std::mem::take(&mut reload_pending) {
                             // Always reload the primary configuration file.
                             let event = Event::new(EventType::ConfigReload(primary.clone()), None);
@@ -318,9 +349,35 @@ mod tests {
             std::fs::write(path, "").unwrap();
         }
         let watcher = monitor(&paths);
+        let parent = imports.canonicalize().unwrap();
+        let watched = ConfigMonitor::watch_paths(paths.to_vec());
+        let mut displaced = HashSet::new();
+        let moved = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+        let saved = NotifyEvent::new(moved).add_path(parent.join("a"));
+        ConfigMonitor::track_displaced(&saved, std::slice::from_ref(&parent), &mut displaced);
+        assert!(displaced.is_empty());
+
+        // Exercise the actual MOVE_SELF translation on Linux. Other platforms
+        // replay the same notification to test delayed recreation.
+        #[cfg(target_os = "linux")]
+        let (_watch, rx) = {
+            let (tx, rx) = mpsc::channel();
+            let mut watch = RecommendedWatcher::new(tx, Config::default()).unwrap();
+            watch.watch(&parent, RecursiveMode::NonRecursive).unwrap();
+            (watch, rx)
+        };
         std::fs::rename(&imports, dir.path().join("previous")).unwrap();
+        #[cfg(target_os = "linux")]
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let event = NotifyEvent::new(moved).add_path(parent.clone());
+        ConfigMonitor::track_displaced(&event, &[parent], &mut displaced);
+        assert!(!ConfigMonitor::restored(&mut displaced, &watched));
         std::fs::create_dir(&imports).unwrap();
+        assert!(!ConfigMonitor::restored(&mut displaced, &watched));
         std::fs::write(&paths[1], "").unwrap();
+        assert!(ConfigMonitor::restored(&mut displaced, &watched));
+        assert!(!ConfigMonitor::restored(&mut displaced, &watched));
         assert!(watcher.needs_restart(&paths));
     }
 
