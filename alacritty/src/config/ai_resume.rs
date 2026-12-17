@@ -18,6 +18,9 @@
 //!
 //! [ai_resume.opencode]
 //! flags = ["--your-opencode-flag"]
+//!
+//! [ai_resume.antigravity]
+//! flags = ["--your-antigravity-flag"]
 //! ```
 
 use serde::Serialize;
@@ -30,6 +33,7 @@ pub struct AiResumeConfig {
     pub codex: CodexResumeConfig,
     pub copilot: CopilotResumeConfig,
     pub opencode: OpencodeResumeConfig,
+    pub antigravity: AntigravityResumeConfig,
 }
 
 #[derive(ConfigDeserialize, Serialize, Default, Clone, PartialEq, Eq, Debug)]
@@ -49,5 +53,10 @@ pub struct CopilotResumeConfig {
 
 #[derive(ConfigDeserialize, Serialize, Default, Clone, PartialEq, Eq, Debug)]
 pub struct OpencodeResumeConfig {
+    pub flags: Vec<String>,
+}
+
+#[derive(ConfigDeserialize, Serialize, Default, Clone, PartialEq, Eq, Debug)]
+pub struct AntigravityResumeConfig {
     pub flags: Vec<String>,
 }

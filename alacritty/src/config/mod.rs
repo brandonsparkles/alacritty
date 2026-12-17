@@ -432,6 +432,17 @@ flags = ["--sandbox", "workspace-write"]
         assert_eq!(config.ai_resume.codex.flags, ["--sandbox", "workspace-write"]);
         assert!(config.ai_resume.claude.flags.is_empty());
         assert!(config.ai_resume.copilot.flags.is_empty());
+        assert!(config.ai_resume.antigravity.flags.is_empty());
+
+        let config = toml::from_str::<UiConfig>(
+            r#"
+[ai_resume.antigravity]
+flags = ["--dangerously-skip-permissions"]
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ai_resume.antigravity.flags, ["--dangerously-skip-permissions"]);
     }
 
     #[test]

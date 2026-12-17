@@ -22,6 +22,8 @@
 //! | codex / codexpilot   | TUI title session ID, rollout fd, or launch id | `<program> <flags> resume <id>`       |
 //! | opencode             | argv `--session <id>`, else the newest         | `ooc <flags> --session <id>`          |
 //! |                      | unclaimed top-level `session_v2` row           |                                       |
+//! | agy                  | `~/.gemini/antigravity-cli/presence/<uuid>.lock` | `agy <flags> --resume <id>`         |
+//! |                      | open fd, else argv `--resume`/`--conversation`/`-r` |                                   |
 //!
 //! Tools are matched by their resolved binary path (via `proc_pidpath`),
 //! falling back to the kernel's saved launch path after an upgrade unlinks the
@@ -113,6 +115,10 @@ pub fn resume_command_for(
                     }
                 } else if is_opencode_binary(path_str) {
                     if let Some(cmd) = opencode_resume(child, shell_cwd, ai_resume) {
+                        return Some(cmd);
+                    }
+                } else if is_antigravity_binary(path_str) {
+                    if let Some(cmd) = antigravity_resume(child, ai_resume) {
                         return Some(cmd);
                     }
                 }
@@ -689,6 +695,10 @@ pub fn normalize_saved_resume_command(command: &str, ai_resume: &AiResumeConfig)
         return opencode_session_id_from_args(&args)
             .map(|id| opencode_resume_command(&id, ai_resume));
     }
+    if program.ends_with("agy") {
+        return antigravity_resume_id_from_args(&args)
+            .map(|id| antigravity_resume_command(&id, ai_resume));
+    }
     None
 }
 
@@ -1043,6 +1053,117 @@ fn opencode_session_from_rows(
     Some(id)
 }
 
+// ---------- antigravity ----------
+
+fn is_antigravity_binary(p: &str) -> bool {
+    Path::new(p).file_name().is_some_and(|name| name == "agy")
+}
+
+/// Non-TUI `agy` subcommands that do not own an interactive chat.
+const ANTIGRAVITY_SUBCOMMANDS: &[&str] = &[
+    "acp",
+    "agent",
+    "agents",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "login",
+    "logout",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "update",
+    "usage",
+];
+
+fn antigravity_is_non_interactive(args: &[String]) -> bool {
+    if args.get(1).is_some_and(|arg| ANTIGRAVITY_SUBCOMMANDS.contains(&arg.as_str())) {
+        return true;
+    }
+    args.iter().skip(1).take_while(|a| a.as_str() != "--").any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--bg-updater"
+                | "-p"
+                | "--print"
+                | "--prompt"
+                | "--hub"
+                | "-h"
+                | "--help"
+                | "-v"
+                | "--version"
+        ) || arg.starts_with("--print=")
+            || arg.starts_with("--prompt=")
+    })
+}
+
+fn antigravity_lock_uuid_from_path(path: &Path) -> Option<String> {
+    if !path.to_str()?.contains("/.gemini/antigravity-cli/presence/") {
+        return None;
+    }
+    let fname = path.file_name()?.to_str()?;
+    let id = fname.strip_suffix(".lock")?;
+    is_uuid_segment(id, 36).then(|| id.to_string())
+}
+
+fn antigravity_resume_id_from_args<S: AsRef<str>>(args: &[S]) -> Option<String> {
+    let mut iter = args.iter().skip(1).take_while(|a| a.as_ref() != "--");
+    while let Some(arg) = iter.next() {
+        let arg = arg.as_ref();
+        if matches!(arg, "--resume" | "--conversation" | "-r") {
+            return iter
+                .next()
+                .map(AsRef::as_ref)
+                .filter(|id| !id.is_empty() && !id.starts_with('-'))
+                .map(ToString::to_string);
+        }
+        if let Some(id) =
+            arg.strip_prefix("--resume=").or_else(|| arg.strip_prefix("--conversation="))
+        {
+            if !id.is_empty() && !id.starts_with('-') {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn antigravity_session_from_open_paths<'a>(
+    open_paths: impl IntoIterator<Item = &'a PathBuf>,
+    args: &[String],
+) -> Option<String> {
+    let mut session: Option<String> = None;
+    for path in open_paths {
+        let Some(id) = antigravity_lock_uuid_from_path(path) else { continue };
+        match &session {
+            Some(previous) if previous != &id => return None,
+            _ => session = Some(id),
+        }
+    }
+    if session.is_some() {
+        return session;
+    }
+    antigravity_resume_id_from_args(args)
+}
+
+fn antigravity_resume(pid: c_int, ai_resume: &AiResumeConfig) -> Option<String> {
+    let args = crate::macos::proc::argv(pid)?;
+    if antigravity_is_non_interactive(&args) {
+        return None;
+    }
+    let open_paths = crate::macos::proc::open_file_paths(pid);
+    let id = antigravity_session_from_open_paths(&open_paths, &args)?;
+    Some(antigravity_resume_command(&id, ai_resume))
+}
+
+fn antigravity_resume_command(session_id: &str, ai_resume: &AiResumeConfig) -> String {
+    build_command("agy", &ai_resume.antigravity.flags, ["--resume", session_id])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,6 +1245,10 @@ mod tests {
         assert_eq!(
             opencode_resume_command("ses_abc", &config),
             "ooc --toml-opencode-flag --session ses_abc"
+        );
+        assert_eq!(
+            antigravity_resume_command("019f9b1e-1076-7d10-941b-136a6d4291ad", &config),
+            "agy --toml-antigravity-flag --resume 019f9b1e-1076-7d10-941b-136a6d4291ad"
         );
     }
 
@@ -1524,6 +1649,7 @@ mod tests {
         config.codex.flags = vec!["--toml-codex-flag".into()];
         config.copilot.flags = vec!["--toml-copilot-flag".into()];
         config.opencode.flags = vec!["--toml-opencode-flag".into()];
+        config.antigravity.flags = vec!["--toml-antigravity-flag".into()];
         config
     }
 
@@ -1741,5 +1867,146 @@ mod tests {
         let unrelated = std::path::PathBuf::from("/usr/lib/libSystem.dylib");
         assert!(codex_session_from_open_paths(&[unrelated], &[], None).is_none());
         assert!(codex_session_from_open_paths(&[], &[], None).is_none());
+    }
+
+    // ── antigravity ──────────────────────────────────────────────────────
+
+    #[test]
+    fn matches_antigravity_binary() {
+        assert!(is_antigravity_binary("/opt/homebrew/bin/agy"));
+        assert!(is_antigravity_binary("/Users/x/.local/bin/agy"));
+        assert!(!is_antigravity_binary("/usr/bin/zsh"));
+        assert!(!is_antigravity_binary("/opt/homebrew/bin/agy-helper"));
+    }
+
+    #[test]
+    fn antigravity_non_interactive_processes_are_skipped() {
+        let interactive = ["agy", "--dangerously-skip-permissions"].map(String::from);
+        assert!(!antigravity_is_non_interactive(&interactive));
+        let positional_dash_p = ["agy", "--", "-p"].map(String::from);
+        assert!(!antigravity_is_non_interactive(&positional_dash_p));
+
+        for args in [
+            vec!["agy", "--bg-updater", "--app_data_dir=antigravity-cli", "--gemini_dir=.gemini"],
+            vec!["agy", "-p", "summarize"],
+            vec!["agy", "--print", "summarize"],
+            vec!["agy", "--print=summarize"],
+            vec!["agy", "--prompt", "summarize"],
+            vec!["agy", "--prompt=summarize"],
+            vec!["agy", "--hub"],
+            vec!["agy", "--help"],
+            vec!["agy", "-h"],
+            vec!["agy", "--version"],
+            vec!["agy", "-v"],
+            vec!["agy", "acp"],
+            vec!["agy", "conversations", "list"],
+            vec!["agy", "update"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            assert!(antigravity_is_non_interactive(&args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn antigravity_lock_uuid_parses_presence_paths() {
+        let uuid = "019f9b1e-1076-7d10-941b-136a6d4291ad";
+        let valid = PathBuf::from(format!("/Users/x/.gemini/antigravity-cli/presence/{uuid}.lock"));
+        assert_eq!(antigravity_lock_uuid_from_path(&valid).as_deref(), Some(uuid));
+
+        for bad in [
+            format!("/tmp/presence/{uuid}.lock"),
+            format!("/Users/x/.gemini/antigravity-cli/presence/{uuid}.db"),
+            "/Users/x/.gemini/antigravity-cli/presence/not-a-uuid.lock".to_string(),
+        ] {
+            assert!(antigravity_lock_uuid_from_path(Path::new(&bad)).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn antigravity_session_prefers_live_lock_and_rejects_ambiguity() {
+        let first = "019f9b1e-1076-7d10-941b-136a6d4291ad";
+        let second = "019f9b1f-1076-7d10-941b-136a6d4291ae";
+        let lock_first =
+            PathBuf::from(format!("/Users/x/.gemini/antigravity-cli/presence/{first}.lock"));
+        let lock_second =
+            PathBuf::from(format!("/Users/x/.gemini/antigravity-cli/presence/{second}.lock"));
+        let args = ["agy", "--resume", first].map(String::from);
+
+        // Live lock beats startup argv (e.g. after `/resume` or `/new`).
+        assert_eq!(
+            antigravity_session_from_open_paths([&lock_second], &args).as_deref(),
+            Some(second)
+        );
+        // Duplicate fds for the same lock remain unambiguous.
+        assert_eq!(
+            antigravity_session_from_open_paths([&lock_second, &lock_second], &args).as_deref(),
+            Some(second)
+        );
+        // Two distinct lock files is ambiguous -> None.
+        assert!(antigravity_session_from_open_paths([&lock_first, &lock_second], &args).is_none());
+        // No open lock falls back to explicit argv id.
+        assert_eq!(antigravity_session_from_open_paths(Vec::<&PathBuf>::new(), &args).as_deref(), Some(first));
+    }
+
+    #[test]
+    fn antigravity_resume_round_trips_and_upgrades_flags() {
+        let config = test_ai_resume_config();
+        let uuid = "019f9b1e-1076-7d10-941b-136a6d4291ad";
+
+        for saved in [
+            format!("agy --resume {uuid}"),
+            format!("agy --dangerously-skip-permissions --resume={uuid}"),
+            format!("agy --conversation {uuid}"),
+            format!("agy --conversation={uuid}"),
+            format!("/opt/homebrew/bin/agy -r {uuid}"),
+        ] {
+            assert_eq!(
+                normalize_saved_resume_command(&saved, &config).as_deref(),
+                Some(format!("agy --toml-antigravity-flag --resume {uuid}").as_str()),
+                "{saved}"
+            );
+        }
+
+        // `--continue` / `-c` and `--` after flags never produce a resume target.
+        for rejected in [
+            "agy --continue",
+            "agy -c",
+            "agy --resume",
+            "agy --resume --dangerously-skip-permissions",
+            "agy --conversation=",
+            &format!("agy -- --resume {uuid}"),
+        ] {
+            assert!(normalize_saved_resume_command(rejected, &config).is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn antigravity_resume_survives_executable_removal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = "/Users/x/project";
+        let uuid = "019f9b1e-1076-7d10-941b-136a6d4291ad";
+        let presence_dir = tmp.path().join(".gemini").join("antigravity-cli").join("presence");
+        std::fs::create_dir_all(&presence_dir).unwrap();
+        let lock_path = presence_dir.join(format!("{uuid}.lock"));
+        std::fs::write(&lock_path, "").unwrap();
+        let executable = tmp.path().join("bin").join("agy");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        let mut child =
+            crate::macos::proc::tests::spawn_test_executable(&executable, Some(&lock_path));
+        std::fs::remove_file(&executable).unwrap();
+
+        let command = resume_command_for(
+            std::process::id() as c_int,
+            Path::new(cwd),
+            None,
+            &test_ai_resume_config(),
+            &OnceCell::new(),
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            command.as_deref(),
+            Some("agy --toml-antigravity-flag --resume 019f9b1e-1076-7d10-941b-136a6d4291ad")
+        );
     }
 }
