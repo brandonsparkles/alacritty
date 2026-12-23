@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result};
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
@@ -101,7 +101,7 @@ fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>> {
 
 pub struct Pty {
     child: Child,
-    file: File,
+    file: ManuallyDrop<File>,
     signals: UnixStream,
     sig_id: SigId,
 }
@@ -297,7 +297,7 @@ pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd
                 set_nonblocking(master_fd)?;
             }
 
-            Ok(Pty { child, file: File::from(master), signals, sig_id })
+            Ok(Pty { child, file: ManuallyDrop::new(File::from(master)), signals, sig_id })
         },
         Err(err) => Err(Error::new(
             err.kind(),
@@ -320,6 +320,12 @@ impl Drop for Pty {
         // Clear signal-hook handler.
         unregister_signal(self.sig_id);
 
+        // Close the master before waiting. An exiting child blocks in the kernel until its
+        // unread output is read or the master goes away, and nothing reads it anymore.
+        //
+        // SAFETY: `file` is never used again, since `self` is being dropped.
+        unsafe { ManuallyDrop::drop(&mut self.file) };
+
         let _ = self.child.wait();
     }
 }
@@ -337,7 +343,7 @@ impl EventedReadWrite for Pty {
     ) -> Result<()> {
         interest.key = PTY_READ_WRITE_TOKEN;
         unsafe {
-            poll.add_with_mode(&self.file, interest, poll_opts)?;
+            poll.add_with_mode(&*self.file, interest, poll_opts)?;
         }
 
         unsafe {
@@ -357,7 +363,7 @@ impl EventedReadWrite for Pty {
         poll_opts: PollMode,
     ) -> Result<()> {
         interest.key = PTY_READ_WRITE_TOKEN;
-        poll.modify_with_mode(&self.file, interest, poll_opts)?;
+        poll.modify_with_mode(&*self.file, interest, poll_opts)?;
 
         poll.modify_with_mode(
             &self.signals,
@@ -368,7 +374,7 @@ impl EventedReadWrite for Pty {
 
     #[inline]
     fn deregister(&mut self, poll: &Arc<Poller>) -> Result<()> {
-        poll.delete(&self.file)?;
+        poll.delete(&*self.file)?;
         poll.delete(&self.signals)
     }
 
@@ -449,4 +455,31 @@ unsafe fn set_nonblocking(fd: c_int) -> Result<()> {
 fn test_get_pw_entry() {
     let mut buf: [i8; 1024] = [0; 1024];
     let _pw = get_pw_entry(&mut buf).unwrap();
+}
+
+#[test]
+fn drop_reaps_child_with_unread_output() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    // Nothing reads the master, so the child fills the PTY's output queue and blocks.
+    let config = Options {
+        shell: Some(crate::tty::Shell::new("/bin/sh".into(), vec!["-c".into(), "yes".into()])),
+        ..Options::default()
+    };
+    let window_size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 1, cell_height: 1 };
+    let pty = new(&config, window_size, 0).unwrap();
+    thread::sleep(Duration::from_millis(500));
+
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        drop(pty);
+        let _ = sender.send(());
+    });
+
+    assert!(
+        receiver.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "Pty::drop never reaped its child"
+    );
 }

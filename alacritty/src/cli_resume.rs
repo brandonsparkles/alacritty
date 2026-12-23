@@ -1168,6 +1168,10 @@ fn antigravity_resume_command(session_id: &str, ai_resume: &AiResumeConfig) -> S
 mod tests {
     use super::*;
 
+    /// Held from spawn to reap by tests that scan the test process's children
+    /// with `resume_command_for`, so one never picks up the other's fixture.
+    static CHILD_SCAN_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn matches_claude_binary() {
         assert!(is_claude_binary("/Users/x/.local/share/claude/versions/2.1.144"));
@@ -1839,6 +1843,7 @@ mod tests {
     fn codex_resume_survives_executable_removal() {
         // A real child holds a rollout open under a Codex vendor path. Removing
         // its executable reproduces an npm upgrade without launching an AI CLI.
+        let _scan = CHILD_SCAN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::TempDir::new().unwrap();
         let cwd = "/Users/x/project";
         let rollout =
@@ -1982,6 +1987,7 @@ mod tests {
 
     #[test]
     fn antigravity_resume_survives_executable_removal() {
+        let _scan = CHILD_SCAN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::TempDir::new().unwrap();
         let cwd = "/Users/x/project";
         let uuid = "019f9b1e-1076-7d10-941b-136a6d4291ad";

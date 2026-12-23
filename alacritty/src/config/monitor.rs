@@ -84,22 +84,41 @@ impl ConfigMonitor {
 
     // A moved directory takes its nonrecursive watch with it. The replacement
     // may not exist yet, so its creation cannot wake the old watcher.
-    fn track_displaced(
-        event: &NotifyEvent,
-        parents: &[PathBuf],
-        displaced: &mut HashSet<PathBuf>,
-    ) {
+    fn track_displaced(event: &NotifyEvent, parents: &[PathBuf], displaced: &mut HashSet<PathBuf>) {
         if matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_)) {
             displaced.extend(event.paths.iter().filter(|p| parents.contains(p)).cloned());
         }
     }
 
-    fn restored(displaced: &mut HashSet<PathBuf>, paths: &[PathBuf]) -> bool {
-        let before = displaced.len();
-        displaced.retain(|parent| {
-            !paths.iter().any(|p| p.parent() == Some(parent.as_path()) && p.is_file())
-        });
-        displaced.len() < before
+    // Replace the watch on each displaced directory whose files are back. The old watch still
+    // follows the moved directory, and this monitor keeps running if the reload fails.
+    fn rearm(
+        watcher: &mut impl Watcher,
+        displaced: &mut HashSet<PathBuf>,
+        paths: &[PathBuf],
+    ) -> bool {
+        let restored: Vec<PathBuf> = displaced
+            .iter()
+            .filter(|parent| {
+                paths.iter().any(|p| p.parent() == Some(parent.as_path()) && p.is_file())
+            })
+            .cloned()
+            .collect();
+
+        for parent in &restored {
+            displaced.remove(parent);
+            // A deleted directory's watch is already gone, so failing to remove it is expected.
+            let _ = watcher.unwatch(parent);
+            if let Err(err) = watcher.watch(parent, RecursiveMode::NonRecursive) {
+                debug!("Unable to watch config directory {parent:?}: {err}");
+                // It vanished again after the check above, so keep polling for it.
+                if !parent.is_dir() {
+                    displaced.insert(parent.clone());
+                }
+            }
+        }
+
+        !restored.is_empty()
     }
 
     pub fn new(paths: Vec<PathBuf>, event_proxy: EventLoopProxy<Event>) -> Option<Self> {
@@ -184,7 +203,7 @@ impl ConfigMonitor {
                         // Go back to polling the events.
                         debouncing_deadline = None;
 
-                        if Self::restored(&mut displaced, &paths) {
+                        if Self::rearm(&mut watcher, &mut displaced, &paths) {
                             failed.store(true, Ordering::Relaxed);
                             reload_pending = true;
                         }
@@ -359,26 +378,32 @@ mod tests {
 
         // Exercise the actual MOVE_SELF translation on Linux. Other platforms
         // replay the same notification to test delayed recreation.
-        #[cfg(target_os = "linux")]
-        let (_watch, rx) = {
-            let (tx, rx) = mpsc::channel();
-            let mut watch = RecommendedWatcher::new(tx, Config::default()).unwrap();
-            watch.watch(&parent, RecursiveMode::NonRecursive).unwrap();
-            (watch, rx)
-        };
+        let (tx, rx) = mpsc::channel();
+        let mut watch = RecommendedWatcher::new(tx, Config::default()).unwrap();
+        watch.watch(&parent, RecursiveMode::NonRecursive).unwrap();
         std::fs::rename(&imports, dir.path().join("previous")).unwrap();
         #[cfg(target_os = "linux")]
         let event = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         #[cfg(not(target_os = "linux"))]
         let event = NotifyEvent::new(moved).add_path(parent.clone());
         ConfigMonitor::track_displaced(&event, &[parent], &mut displaced);
-        assert!(!ConfigMonitor::restored(&mut displaced, &watched));
+        assert!(!ConfigMonitor::rearm(&mut watch, &mut displaced, &watched));
         std::fs::create_dir(&imports).unwrap();
-        assert!(!ConfigMonitor::restored(&mut displaced, &watched));
+        assert!(!ConfigMonitor::rearm(&mut watch, &mut displaced, &watched));
         std::fs::write(&paths[1], "").unwrap();
-        assert!(ConfigMonitor::restored(&mut displaced, &watched));
-        assert!(!ConfigMonitor::restored(&mut displaced, &watched));
+        assert!(ConfigMonitor::rearm(&mut watch, &mut displaced, &watched));
+        assert!(!ConfigMonitor::rearm(&mut watch, &mut displaced, &watched));
         assert!(watcher.needs_restart(&paths));
+
+        // A save made after a failed reload must still reach the same watcher.
+        while rx.try_recv().is_ok() {}
+        std::fs::write(&paths[1], "saved").unwrap();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            if ConfigMonitor::needs_reload(&event, &watched) {
+                break;
+            }
+        }
     }
 
     #[cfg(unix)]
