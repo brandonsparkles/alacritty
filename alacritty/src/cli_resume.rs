@@ -600,17 +600,63 @@ fn codex_resume(
     });
     let candidates = open_paths.iter().chain(shared_paths.into_iter().flatten());
     let id = codex_session_from_open_paths(candidates, &args, title_id)?;
-    Some(codex_resume_command(program, &id, ai_resume))
+    Some(codex_resume_command(program, &id, codex_profile_from_args(&args), ai_resume))
 }
 
-fn codex_resume_command(program: &str, session_id: &str, ai_resume: &AiResumeConfig) -> String {
-    build_command(program, &ai_resume.codex.flags, ["resume", session_id])
+/// Codex launcher shell functions in ~/.zshrc, keyed by the `--profile` they
+/// pass. They set up their own provider auth, and they already pass the
+/// approvals bypass flag, which Codex rejects when it appears twice.
+const CODEX_WRAPPERS: &[(&str, &str)] =
+    &[("xmo", "mimo"), ("xfu", "stepfun"), ("xor", "openrouter")];
+
+/// The `--profile` name in Codex argv or flags. Only a plain name is kept, so
+/// nothing else from the command line reaches session.json or the shell.
+fn codex_profile_from_args<S: AsRef<str>>(args: &[S]) -> Option<&str> {
+    let mut args = args.iter().map(AsRef::as_ref).take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        let name = if arg == "--profile" || arg == "-p" {
+            args.next()
+        } else {
+            arg.strip_prefix("--profile=")
+        };
+        if let Some(name) = name {
+            let plain = name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            return plain.then_some(name);
+        }
+    }
+    None
+}
+
+fn codex_resume_command(
+    program: &str,
+    session_id: &str,
+    profile: Option<&str>,
+    ai_resume: &AiResumeConfig,
+) -> String {
+    let mut flags = ai_resume.codex.flags.clone();
+    // A profile pinned by the configured flags wins over the launch profile.
+    let profile = profile.filter(|_| codex_profile_from_args(&flags).is_none());
+    if let Some(profile) = profile {
+        let wrapper = CODEX_WRAPPERS.iter().find(|(_, name)| *name == profile);
+        if let Some((wrapper, _)) = wrapper.filter(|_| program == "codex") {
+            flags.retain(|flag| {
+                !matches!(flag.as_str(), "--dangerously-bypass-approvals-and-sandbox" | "--yolo")
+            });
+            return build_command(wrapper, &flags, ["resume", session_id]);
+        }
+        flags.extend(["--profile".to_string(), profile.to_string()]);
+    }
+    build_command(program, &flags, ["resume", session_id])
 }
 
 /// CodexPilot can resume upstream Codex UUIDs. Session names are scoped
 /// to each program's session store.
 pub fn normalized_codex_resume_target(command: &str) -> Option<String> {
     let (program, _) = command.split_once(' ')?;
+    // The launcher wrappers use the plain `codex` session store.
+    let is_wrapper = CODEX_WRAPPERS.iter().any(|(wrapper, _)| *wrapper == program);
+    let program = if is_wrapper { "codex" } else { program };
     if !matches!(program, "codex" | "codexpilot") {
         return None;
     }
@@ -683,13 +729,18 @@ pub fn normalize_saved_resume_command(command: &str, ai_resume: &AiResumeConfig)
     if program.ends_with("copilot") {
         return copilot_resume_id_from_args(&args).map(|id| copilot_resume_command(&id, ai_resume));
     }
+    if let Some((_, profile)) = CODEX_WRAPPERS.iter().find(|(wrapper, _)| *wrapper == program) {
+        return codex_resume_id_from_args(&args)
+            .map(|id| codex_resume_command("codex", &id, Some(profile), ai_resume));
+    }
+    let profile = codex_profile_from_args(&args);
     if program.ends_with("codexpilot") {
         return codex_resume_id_from_args(&args)
-            .map(|id| codex_resume_command("codexpilot", &id, ai_resume));
+            .map(|id| codex_resume_command("codexpilot", &id, profile, ai_resume));
     }
     if program.ends_with("codex") {
         return codex_resume_id_from_args(&args)
-            .map(|id| codex_resume_command("codex", &id, ai_resume));
+            .map(|id| codex_resume_command("codex", &id, profile, ai_resume));
     }
     if program == "ooc" || program.ends_with("opencode") {
         return opencode_session_id_from_args(&args)
@@ -1239,11 +1290,11 @@ mod tests {
             "copilot --toml-copilot-flag --mouse=on --resume=copilot-session"
         );
         assert_eq!(
-            codex_resume_command("codex", "codex-session", &config),
+            codex_resume_command("codex", "codex-session", None, &config),
             "codex --toml-codex-flag resume codex-session"
         );
         assert_eq!(
-            codex_resume_command("codexpilot", "codex-session", &config),
+            codex_resume_command("codexpilot", "codex-session", None, &config),
             "codexpilot --toml-codex-flag resume codex-session"
         );
         assert_eq!(
@@ -1440,8 +1491,48 @@ mod tests {
         let mut config = test_ai_resume_config();
         config.codex.flags = vec!["--sandbox".into(), "workspace-write".into()];
         assert_eq!(
-            codex_resume_command("codex", "codex-session", &config),
+            codex_resume_command("codex", "codex-session", None, &config),
             "codex --sandbox workspace-write resume codex-session"
+        );
+    }
+
+    #[test]
+    fn codex_launch_profile_survives_save_and_load() {
+        let mut config = test_ai_resume_config();
+        config.codex.flags =
+            vec!["--dangerously-bypass-approvals-and-sandbox".into(), "--search".into()];
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        let plain = "codex --dangerously-bypass-approvals-and-sandbox --search";
+        for (args, expected) in [
+            (&["codex"][..], format!("{plain} resume {id}")),
+            (&["codex", "--profile", "mimo"][..], format!("xmo --search resume {id}")),
+            (&["codex", "--profile=stepfun"][..], format!("xfu --search resume {id}")),
+            (&["codex", "-p", "openrouter"][..], format!("xor --search resume {id}")),
+            (&["codex", "--profile", "glm"][..], format!("{plain} --profile glm resume {id}")),
+            (&["codex", "--profile", "a;b"][..], format!("{plain} resume {id}")),
+            (&["codex", "--", "--profile", "mimo"][..], format!("{plain} resume {id}")),
+        ] {
+            let saved =
+                codex_resume_command("codex", id, codex_profile_from_args(args), &config);
+            assert_eq!(saved, expected);
+            assert_eq!(normalize_saved_resume_command(&saved, &config), Some(expected));
+            assert_eq!(
+                normalized_codex_resume_target(&saved),
+                Some(id.replace('-', "")),
+                "{saved}"
+            );
+        }
+        assert_eq!(
+            codex_resume_command("codexpilot", id, Some("mimo"), &config),
+            format!(
+                "codexpilot --dangerously-bypass-approvals-and-sandbox --search --profile mimo \
+                 resume {id}"
+            )
+        );
+        config.codex.flags = vec!["--profile".into(), "work".into()];
+        assert_eq!(
+            codex_resume_command("codex", id, Some("mimo"), &config),
+            format!("codex --profile work resume {id}")
         );
     }
 
@@ -1450,7 +1541,7 @@ mod tests {
         let mut config = test_ai_resume_config();
         config.codex.flags = vec!["--config".into(), "model=\"gpt-5 codex\"".into()];
         assert_eq!(
-            codex_resume_command("codex", "codex-session", &config),
+            codex_resume_command("codex", "codex-session", None, &config),
             "codex --config 'model=\"gpt-5 codex\"' resume codex-session"
         );
     }
