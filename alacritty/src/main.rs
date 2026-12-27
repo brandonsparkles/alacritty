@@ -75,14 +75,6 @@ use crate::macos::locale;
 use crate::polling::{IoListener, ipc};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // macOS: clear saved session if the user is holding Shift at launch.
-    // Replaces the lost-by-design "Reopen Without Restoring" opt-out we
-    // used to get for free by living under Saved Application State.
-    #[cfg(target_os = "macos")]
-    if should_clear_session_on_launch() {
-        session::Session::clear();
-    }
-
     #[cfg(windows)]
     panic::attach_handler();
 
@@ -150,6 +142,10 @@ impl Drop for TemporaryFiles {
 /// Creates a window, the terminal state, PTY, I/O event loop, input processor,
 /// config change monitor, and runs the main display loop.
 fn alacritty(mut options: Options) -> Result<(), Box<dyn Error>> {
+    // macOS: read Shift before the slow startup work, while it is still held.
+    #[cfg(target_os = "macos")]
+    let shift_at_launch = should_clear_session_on_launch();
+
     // Setup winit event loop.
     let window_event_loop = EventLoop::<Event>::with_user_event().build()?;
 
@@ -254,6 +250,13 @@ fn alacritty(mut options: Options) -> Result<(), Box<dyn Error>> {
         Processor::new(config, options, &window_event_loop, budget_state, budget_config);
     #[cfg(not(target_os = "macos"))]
     let mut processor = Processor::new(config, options, &window_event_loop);
+
+    // Shift at launch replaces the lost-by-design "Reopen Without Restoring" opt-out we
+    // used to get for free by living under Saved Application State.
+    #[cfg(target_os = "macos")]
+    if shift_at_launch {
+        processor.discard_saved_session();
+    }
 
     // Start event loop and block until shutdown.
     let result = processor.run(window_event_loop);

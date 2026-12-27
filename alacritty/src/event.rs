@@ -412,6 +412,15 @@ impl Processor {
         Ok(())
     }
 
+    /// Delete the saved session before it is restored. Only the session owner
+    /// may: a second or one-off instance would delete the owner's file.
+    #[cfg(target_os = "macos")]
+    pub fn discard_saved_session(&self) {
+        if self.session_owner.is_some() {
+            crate::session::Session::clear();
+        }
+    }
+
     /// Returns true when the CLI invocation supplied options that should
     /// suppress session restoration (e.g. `alacritty -e cmd` or
     /// `--working-directory /foo`). We don't want a deliberate one-off
