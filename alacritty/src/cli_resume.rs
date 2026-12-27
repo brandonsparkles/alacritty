@@ -20,6 +20,8 @@
 //! | copilot              | `~/.copilot/logs/process-<ts>-<pid>.log` last  | `copilot <flags> --resume=<id>`       |
 //! |                      | "Registering foreground session: <uuid>" entry |                                       |
 //! | codex / codexpilot   | TUI title session ID, rollout fd, or launch id | `<program> <flags> resume <id>`       |
+//! |                      |                                                | (`CODEX_HOME` prefix under a `cdx`    |
+//! |                      |                                                | account login)                        |
 //! | opencode             | argv `--session <id>`, else the newest         | `ooc <flags> --session <id>`          |
 //! |                      | unclaimed top-level `session_v2` row           |                                       |
 //! | agy                  | `~/.gemini/antigravity-cli/presence/<uuid>.lock` | `agy <flags> --resume <id>`         |
@@ -330,8 +332,13 @@ fn claude_account_label(config_dir: &str) -> Option<&str> {
 /// Prefix a built command with a `CLAUDE_CONFIG_DIR` assignment so a session
 /// living in a non-default account store resumes against that store's login.
 fn with_config_dir_prefix(core: String, config_dir: Option<&str>) -> String {
-    match config_dir {
-        Some(dir) => format!("CLAUDE_CONFIG_DIR={} {}", shell_quote(dir), core),
+    with_dir_prefix(core, "CLAUDE_CONFIG_DIR", config_dir)
+}
+
+/// Prefix a built command with a `NAME=<dir>` assignment.
+fn with_dir_prefix(core: String, name: &str, dir: Option<&str>) -> String {
+    match dir {
+        Some(dir) => format!("{name}={} {core}", shell_quote(dir)),
         None => core,
     }
 }
@@ -564,6 +571,60 @@ fn codex_program_for_binary(p: &str) -> Option<&'static str> {
     None
 }
 
+/// A `cdx` account store (`~/.codex-accounts/<label>`): the only `CODEX_HOME`
+/// that is saved and replayed, so nothing else from a process environment
+/// reaches session.json or the shell. The stock `~/.codex` needs no assignment.
+fn codex_account_home(dir: &str) -> Option<&str> {
+    let accounts = home::home_dir()?.join(".codex-accounts");
+    let label = Path::new(dir).strip_prefix(accounts).ok()?.to_str()?;
+    let plain = !label.is_empty()
+        && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    plain.then_some(dir)
+}
+
+/// Codex options whose value is the following argument.
+const CODEX_VALUE_OPTIONS: &[&str] = &[
+    "-a",
+    "--ask-for-approval",
+    "--add-dir",
+    "-c",
+    "--config",
+    "-C",
+    "--cd",
+    "--disable",
+    "--enable",
+    "--env",
+    "-i",
+    "--image",
+    "--local-provider",
+    "-m",
+    "--model",
+    "-p",
+    "--profile",
+    "--remote",
+    "--remote-auth-token-env",
+    "-s",
+    "--sandbox",
+];
+
+/// The first positional argument of Codex argv: its subcommand, or a prompt.
+/// The launchers put global flags ahead of it (`--profile mimo exec …`).
+fn codex_subcommand<S: AsRef<str>>(args: &[S]) -> Option<&str> {
+    let mut args = args.iter().skip(1).map(AsRef::as_ref);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') {
+            return Some(arg);
+        }
+        if CODEX_VALUE_OPTIONS.contains(&arg) {
+            args.next();
+        }
+    }
+    None
+}
+
 /// A local Codex TUI can report the displayed thread in its OSC title. Legacy
 /// TUIs without this title can use an unambiguous process-owned rollout or an
 /// explicit launch ID.
@@ -577,7 +638,7 @@ fn codex_resume(
     let args = crate::macos::proc::argv(pid)?;
     let options = args.iter().skip(1).take_while(|arg| arg.as_str() != "--");
     if options.clone().any(|arg| arg == "--remote" || arg.starts_with("--remote="))
-        || args.get(1).is_some_and(|arg| matches!(arg.as_str(), "app-server" | "exec" | "e"))
+        || codex_subcommand(&args).is_some_and(|arg| matches!(arg, "app-server" | "exec" | "e"))
     {
         return None;
     }
@@ -595,12 +656,19 @@ fn codex_resume(
     // Consult the shared pool only to confirm an ID from this terminal.
     let shared_paths = title_id.map(|_| {
         daemon_paths.get_or_init(|| {
-            codex_daemon_pid().map(crate::macos::proc::open_file_paths).unwrap_or_default()
+            let Some(home) = home::home_dir() else { return Vec::new() };
+            codex_daemon_pids(&home)
+                .into_iter()
+                .flat_map(crate::macos::proc::open_file_paths)
+                .collect()
         })
     });
     let candidates = open_paths.iter().chain(shared_paths.into_iter().flatten());
     let id = codex_session_from_open_paths(candidates, &args, title_id)?;
-    Some(codex_resume_command(program, &id, codex_profile_from_args(&args), ai_resume))
+    let command = codex_resume_command(program, &id, codex_profile_from_args(&args), ai_resume);
+    let account = crate::macos::proc::env_var(pid, "CODEX_HOME");
+    let account = account.as_deref().and_then(codex_account_home);
+    Some(with_dir_prefix(command, "CODEX_HOME", account))
 }
 
 /// Codex launcher shell functions in ~/.zshrc, keyed by the `--profile` they
@@ -653,6 +721,11 @@ fn codex_resume_command(
 /// CodexPilot can resume upstream Codex UUIDs. Session names are scoped
 /// to each program's session store.
 pub fn normalized_codex_resume_target(command: &str) -> Option<String> {
+    // Account logins share one session store, so the account is not part of the target.
+    let command = match command.split_once(' ') {
+        Some((first, rest)) if first.starts_with("CODEX_HOME=") => rest,
+        _ => command,
+    };
     let (program, _) = command.split_once(' ')?;
     // The launcher wrappers use the plain `codex` session store.
     let is_wrapper = CODEX_WRAPPERS.iter().any(|(wrapper, _)| *wrapper == program);
@@ -679,6 +752,8 @@ pub fn normalize_saved_resume_command(command: &str, ai_resume: &AiResumeConfig)
     // account store. Pull leading NAME=VALUE tokens off so the program is the
     // first token again. (Store paths live under $HOME and are whitespace-free.)
     let mut config_dir: Option<String> = None;
+    // `CODEX_HOME=…` does the same for a `cdx` account login.
+    let mut codex_home: Option<String> = None;
     while let Some(first) = args.first().copied() {
         let Some((name, value)) = first.split_once('=') else { break };
         if name.is_empty()
@@ -688,6 +763,9 @@ pub fn normalize_saved_resume_command(command: &str, ai_resume: &AiResumeConfig)
         }
         if name == "CLAUDE_CONFIG_DIR" {
             config_dir = Some(unshell_quote(value));
+        }
+        if name == "CODEX_HOME" {
+            codex_home = codex_account_home(&unshell_quote(value)).map(str::to_string);
         }
         args.remove(0);
     }
@@ -729,18 +807,21 @@ pub fn normalize_saved_resume_command(command: &str, ai_resume: &AiResumeConfig)
     if program.ends_with("copilot") {
         return copilot_resume_id_from_args(&args).map(|id| copilot_resume_command(&id, ai_resume));
     }
+    let replay_codex = |program: &str, profile: Option<&str>| {
+        codex_resume_id_from_args(&args).map(|id| {
+            let command = codex_resume_command(program, &id, profile, ai_resume);
+            with_dir_prefix(command, "CODEX_HOME", codex_home.as_deref())
+        })
+    };
     if let Some((_, profile)) = CODEX_WRAPPERS.iter().find(|(wrapper, _)| *wrapper == program) {
-        return codex_resume_id_from_args(&args)
-            .map(|id| codex_resume_command("codex", &id, Some(profile), ai_resume));
+        return replay_codex("codex", Some(profile));
     }
     let profile = codex_profile_from_args(&args);
     if program.ends_with("codexpilot") {
-        return codex_resume_id_from_args(&args)
-            .map(|id| codex_resume_command("codexpilot", &id, profile, ai_resume));
+        return replay_codex("codexpilot", profile);
     }
     if program.ends_with("codex") {
-        return codex_resume_id_from_args(&args)
-            .map(|id| codex_resume_command("codex", &id, profile, ai_resume));
+        return replay_codex("codex", profile);
     }
     if program == "ooc" || program.ends_with("opencode") {
         return opencode_session_id_from_args(&args)
@@ -872,14 +953,17 @@ fn codex_session_from_open_paths<'a>(
     codex_resume_id_from_args(&args)
 }
 
-/// The managed-daemon PID recorded in `~/.codex/app-server-daemon/daemon.pid`.
-fn codex_daemon_pid() -> Option<c_int> {
-    let mut p = home::home_dir()?;
-    p.push(".codex");
-    p.push("app-server-daemon");
-    p.push("daemon.pid");
-    let raw = std::fs::read_to_string(p).ok()?;
-    parse_codex_daemon_pid(&raw)
+/// The managed-daemon PIDs recorded in `<CODEX_HOME>/app-server-daemon/daemon.pid`
+/// for the stock `~/.codex` login and every `cdx` account store: each account
+/// runs its own daemon.
+fn codex_daemon_pids(home: &Path) -> Vec<c_int> {
+    let accounts = std::fs::read_dir(home.join(".codex-accounts"));
+    let accounts = accounts.into_iter().flatten().flatten().map(|entry| entry.path());
+    std::iter::once(home.join(".codex"))
+        .chain(accounts)
+        .filter_map(|dir| std::fs::read_to_string(dir.join("app-server-daemon/daemon.pid")).ok())
+        .filter_map(|raw| parse_codex_daemon_pid(&raw))
+        .collect()
 }
 
 /// Parse a daemon.pid record. `processIdentity.startSeconds` must match the
@@ -1537,6 +1621,71 @@ mod tests {
     }
 
     #[test]
+    fn codex_account_login_survives_save_and_load() {
+        let config = test_ai_resume_config();
+        let dir = home::home_dir().unwrap().join(".codex-accounts/acct2");
+        let dir = dir.to_str().unwrap();
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        for command in [
+            codex_resume_command("codex", id, None, &config),
+            codex_resume_command("codex", id, Some("mimo"), &config),
+            codex_resume_command("codexpilot", id, None, &config),
+        ] {
+            let saved = with_dir_prefix(command.clone(), "CODEX_HOME", codex_account_home(dir));
+            assert_eq!(saved, format!("CODEX_HOME={dir} {command}"));
+            assert_eq!(normalize_saved_resume_command(&saved, &config), Some(saved.clone()));
+            // Accounts share sessions, so two tabs on one chat still collide.
+            assert_eq!(
+                normalized_codex_resume_target(&saved),
+                normalized_codex_resume_target(&command),
+                "{saved}"
+            );
+        }
+        // Only a cdx account store is replayed.
+        let plain = codex_resume_command("codex", id, None, &config);
+        for other in ["/tmp/elsewhere", "/tmp/.codex-accounts/acct2"] {
+            assert_eq!(codex_account_home(other), None, "{other}");
+            assert_eq!(
+                normalize_saved_resume_command(&format!("CODEX_HOME={other} {plain}"), &config),
+                Some(plain.clone())
+            );
+        }
+        assert_eq!(codex_account_home(&format!("{dir}/nested")), None);
+        assert_eq!(codex_account_home(&format!("{dir};true")), None);
+    }
+
+    #[test]
+    fn codex_subcommand_is_found_behind_global_flags() {
+        for (args, expected) in [
+            (&["codex", "exec", "hi"][..], Some("exec")),
+            (
+                &["codex", "--dangerously-bypass-approvals-and-sandbox", "--profile", "mimo", "e"]
+                    [..],
+                Some("e"),
+            ),
+            (&["codex", "-c", "a=b", "--search", "app-server"][..], Some("app-server")),
+            (&["codex", "--profile=mimo", "exec"][..], Some("exec")),
+            (&["codex", "-m", "exec", "resume", "id"][..], Some("resume")),
+            (&["codex", "--search"][..], None),
+            (&["codex", "--", "exec"][..], None),
+        ] {
+            assert_eq!(codex_subcommand(args), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn codex_daemon_pids_include_every_account_login() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (login, pid) in [(".codex", 101), (".codex-accounts/acct2", 202)] {
+            let dir = tmp.path().join(login).join("app-server-daemon");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("daemon.pid"), format!(r#"{{"pid":{pid}}}"#)).unwrap();
+        }
+        std::fs::create_dir_all(tmp.path().join(".codex-accounts/idle")).unwrap();
+        assert_eq!(codex_daemon_pids(tmp.path()), [101, 202]);
+    }
+
+    #[test]
     fn resume_command_quotes_configured_flags_for_shell() {
         let mut config = test_ai_resume_config();
         config.codex.flags = vec!["--config".into(), "model=\"gpt-5 codex\"".into()];
@@ -1956,6 +2105,38 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(command.as_deref(), Some("codex --toml-codex-flag resume uuid-upgraded"));
+    }
+
+    #[test]
+    fn codex_resume_keeps_the_account_login_of_the_running_process() {
+        let _scan = CHILD_SCAN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = "/Users/x/project";
+        let rollout =
+            make_rollout(&tmp, "2026/07/11", "2026-07-11T16-36-37", "uuid-account", cwd, false);
+        let account = home::home_dir().unwrap().join(".codex-accounts/acct2");
+        let account = account.to_str().unwrap();
+        let executable = tmp.path().join("@openai/codex/bin/codex");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        let mut child = crate::macos::proc::tests::spawn_test_executable_with_env(
+            &executable,
+            &rollout,
+            ("CODEX_HOME", account),
+        );
+
+        let command = resume_command_for(
+            std::process::id() as c_int,
+            Path::new(cwd),
+            None,
+            &test_ai_resume_config(),
+            &OnceCell::new(),
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            command,
+            Some(format!("CODEX_HOME={account} codex --toml-codex-flag resume uuid-account"))
+        );
     }
 
     #[test]

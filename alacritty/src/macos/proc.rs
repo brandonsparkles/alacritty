@@ -214,7 +214,7 @@ pub fn start_tvsec(pid: c_int) -> Option<u64> {
 
 /// Read the kernel's saved executable path, argv, and environment. Shared by
 /// executable identification and explicit resume-argument parsing; callers
-/// only expose the path or argv, never the environment.
+/// only expose the path, argv, or one named variable, never the environment.
 fn process_args(pid: c_int) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut buf = vec![0u8; 256 * 1024];
@@ -271,6 +271,23 @@ pub fn argv(pid: c_int) -> Option<Vec<String>> {
     }
 
     (!args.is_empty()).then_some(args)
+}
+
+/// Return one variable from the environment `pid` was started with.
+pub fn env_var(pid: c_int, name: &str) -> Option<String> {
+    let buf = process_args(pid)?;
+    let (argc, rest) = buf.split_first_chunk::<{ mem::size_of::<c_int>() }>()?;
+    let argc = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
+    // The saved executable path and its NUL padding precede argv.
+    let rest = &rest[rest.iter().position(|&byte| byte == 0)?..];
+    let rest = &rest[rest.iter().position(|&byte| byte != 0)?..];
+    // One NUL-terminated field per argument (possibly empty), then the
+    // environment, which ends at the first empty field.
+    rest.split(|&byte| byte == 0)
+        .skip(argc)
+        .take_while(|field| !field.is_empty())
+        .find_map(|field| field.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
+        .map(|value| String::from_utf8_lossy(value).into_owned())
 }
 
 /// Return the filesystem paths of every regular file `pid` currently holds
@@ -532,7 +549,16 @@ pub(crate) mod tests {
 
     pub(crate) fn spawn_test_executable(path: &Path, rollout: Option<&Path>) -> process::Child {
         copy_test_executable(path);
-        spawn_copied_executable(&path.canonicalize().unwrap(), rollout)
+        spawn_copied_executable(&path.canonicalize().unwrap(), rollout, None)
+    }
+
+    pub(crate) fn spawn_test_executable_with_env(
+        path: &Path,
+        rollout: &Path,
+        env: (&str, &str),
+    ) -> process::Child {
+        copy_test_executable(path);
+        spawn_copied_executable(&path.canonicalize().unwrap(), Some(rollout), Some(env))
     }
 
     /// Copy the test binary to `binary` and exec it through `launch` (e.g. a
@@ -543,7 +569,7 @@ pub(crate) mod tests {
         rollout: Option<&Path>,
     ) -> process::Child {
         copy_test_executable(binary);
-        spawn_copied_executable(launch, rollout)
+        spawn_copied_executable(launch, rollout, None)
     }
 
     fn copy_test_executable(path: &Path) {
@@ -552,7 +578,11 @@ pub(crate) mod tests {
         std::fs::copy(env::current_exe().unwrap(), path).unwrap();
     }
 
-    fn spawn_copied_executable(launch: &Path, rollout: Option<&Path>) -> process::Child {
+    fn spawn_copied_executable(
+        launch: &Path,
+        rollout: Option<&Path>,
+        env: Option<(&str, &str)>,
+    ) -> process::Child {
         let mut command = process::Command::new(launch);
         command
             .args([
@@ -563,6 +593,8 @@ pub(crate) mod tests {
             ])
             .env("ALACRITTY_TEST_EXECUTABLE_REMOVAL", "1")
             .env_remove("ALACRITTY_TEST_ROLLOUT")
+            .env_remove("CODEX_HOME")
+            .envs(env)
             .stdin(process::Stdio::piped())
             .stdout(process::Stdio::piped());
         if let Some(rollout) = rollout {
@@ -587,6 +619,31 @@ pub(crate) mod tests {
         println!("ready");
         std::io::stdout().flush().unwrap();
         std::io::stdin().read_line(&mut String::new()).unwrap();
+    }
+
+    #[test]
+    fn env_var_reads_one_variable_past_empty_arguments() {
+        let mut child = process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "macos::proc::tests::executable_removal_child", "--ignored", ""])
+            .arg("--nocapture")
+            .env("ALACRITTY_TEST_EXECUTABLE_REMOVAL", "1")
+            .env("ALACRITTY_TEST_ENV_VAR", "a=b c")
+            .env_remove("ALACRITTY_TEST_ROLLOUT")
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = std::io::BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap() == "ready");
+        let pid = child.id() as i32;
+        let value = super::env_var(pid, "ALACRITTY_TEST_ENV_VAR");
+        let prefix = super::env_var(pid, "ALACRITTY_TEST_ENV");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ready, "fixture exited early");
+        assert_eq!(value.as_deref(), Some("a=b c"));
+        assert_eq!(prefix, None);
     }
 
     #[test]
