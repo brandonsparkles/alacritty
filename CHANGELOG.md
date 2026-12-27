@@ -24,6 +24,8 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - Unbounded Kitty keyboard mode stack size
 - Keyboard and mouse bindings missing from `alacritty msg get-config` output
 - macOS fork: Restore Codex tabs on the provider profile they were launched with
+- macOS fork: Restore Codex tabs launched from a `cdx` account store under their `CODEX_HOME`
+- macOS fork: Budget usage merges the `usage.json` other instances saved on every tick
 
 ## 0.17.0
 

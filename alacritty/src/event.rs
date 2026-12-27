@@ -330,6 +330,14 @@ impl Processor {
         event_loop: &ActiveEventLoop,
         window_options: WindowOptions,
     ) -> Result<(), Box<dyn Error>> {
+        // A daemon's first window arrives over IPC, after it claimed the session.
+        // If it asks for a command, cwd or title, restoring would override that
+        // and saving would replace the unrestored tabs, so give the session up.
+        #[cfg(target_os = "macos")]
+        if Self::cli_overrides_restore(&window_options) && self.session_owner.take().is_some() {
+            info!("First window overrides session restore; keeping the saved session untouched");
+        }
+
         // macOS: if a session was saved on the previous run, restore it. Only
         // the session owner does: a command/cwd/title on the CLI should win over
         // restoration, and a second instance must not duplicate the first.
