@@ -240,7 +240,8 @@ impl Budget {
                 return;
             },
         };
-        let tmp = path.with_extension("json.tmp");
+        // Per-process name: instances writing at once must not share a temp file.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         if let Err(err) = fs::write(&tmp, json) {
             warn_save_failure(format_args!("Could not write {}: {err}", tmp.display()));
             return;
@@ -252,6 +253,48 @@ impl Budget {
                 path.display()
             ));
             let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    /// Fold in what other instances have saved since this one last looked.
+    /// An absent or unreadable file leaves the in-memory state as it is.
+    pub fn sync_from_disk(&mut self, cfg: &BudgetConfig) {
+        let disk = Self::path()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok());
+        if let Some(disk) = disk {
+            self.merge_from(&disk, cfg);
+        }
+    }
+
+    /// Take the stricter of both states for the same day and week: counters
+    /// only rise and a spent courtesy stays spent. Day and week keys follow this
+    /// process's clock, never the file, and an extension is adopted only as a
+    /// new redemption no longer than the configured one.
+    fn merge_from(&mut self, other: &Self, cfg: &BudgetConfig) {
+        self.refresh_day_boundary(cfg);
+        let now = unix_now();
+
+        if other.date_chicago == self.date_chicago {
+            self.active_seconds = self.active_seconds.max(other.active_seconds);
+            if other.courtesy_used && !self.courtesy_used {
+                self.courtesy_used = true;
+                self.courtesy_expires_at = other
+                    .courtesy_expires_at
+                    .filter(|&at| at <= now.saturating_add(cfg.courtesy_seconds));
+            }
+        }
+
+        if other.weekly_extension_week == self.weekly_extension_week {
+            self.weekly_active_seconds =
+                self.weekly_active_seconds.max(other.weekly_active_seconds);
+            if other.weekly_extension_used_seconds > self.weekly_extension_used_seconds {
+                self.weekly_extension_used_seconds = other.weekly_extension_used_seconds;
+                let longest = now.saturating_add(cfg.weekly_extension_seconds);
+                self.weekly_extension_expires_at = self
+                    .weekly_extension_expires_at
+                    .max(other.weekly_extension_expires_at.filter(|&at| at <= longest));
+            }
         }
     }
 
@@ -615,6 +658,66 @@ mod tests {
         assert_eq!(budget.weekly_extension_week, "9999-W52", "stored week key must survive");
         assert_eq!(budget.weekly_extension_used_seconds, 7_200, "weekly allowance must survive");
         assert_eq!(budget.weekly_active_seconds, 20_000);
+    }
+
+    #[test]
+    fn merge_shares_usage_between_instances_without_refunding() {
+        let cfg = BudgetConfig::default();
+        let day = current_day_key(&cfg);
+        let week = current_week_key(&cfg);
+        let mine = Budget {
+            date_chicago: day.clone(),
+            active_seconds: 500,
+            weekly_active_seconds: 900,
+            weekly_extension_week: week.clone(),
+            ..Budget::default()
+        };
+
+        let expires = unix_now() + 60;
+        let mut merged = mine.clone();
+        merged.merge_from(
+            &Budget {
+                active_seconds: 800,
+                weekly_active_seconds: 700,
+                courtesy_used: true,
+                courtesy_expires_at: Some(expires),
+                weekly_extension_used_seconds: 3_600,
+                weekly_extension_expires_at: Some(expires),
+                ..mine.clone()
+            },
+            &cfg,
+        );
+        assert_eq!(merged.active_seconds, 800);
+        assert_eq!(merged.weekly_active_seconds, 900);
+        assert!(merged.courtesy_used);
+        assert_eq!(merged.courtesy_expires_at, Some(expires));
+        assert_eq!(merged.weekly_extension_used_seconds, 3_600);
+        assert_eq!(merged.weekly_extension_expires_at, Some(expires));
+
+        // A staler file never lowers anything.
+        let spent = merged.clone();
+        merged.merge_from(&mine, &cfg);
+        assert!(merged.same_persistent_state(&spent));
+
+        // Neither a future day nor an oversized extension buys time.
+        let mut guarded = mine.clone();
+        guarded.merge_from(
+            &Budget { date_chicago: "9999-12-31".to_string(), active_seconds: 0, ..mine.clone() },
+            &cfg,
+        );
+        assert!(guarded.same_persistent_state(&mine));
+        guarded.merge_from(
+            &Budget {
+                courtesy_used: true,
+                courtesy_expires_at: Some(u64::MAX),
+                weekly_extension_used_seconds: 3_600,
+                weekly_extension_expires_at: Some(u64::MAX),
+                ..mine.clone()
+            },
+            &cfg,
+        );
+        assert_eq!(guarded.courtesy_expires_at, None);
+        assert_eq!(guarded.weekly_extension_expires_at, None);
     }
 
     #[test]

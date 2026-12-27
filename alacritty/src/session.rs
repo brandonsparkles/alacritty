@@ -21,13 +21,15 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
-use log::{Level, log, warn};
+use log::{Level, info, log, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::cli_resume::{normalize_saved_resume_command, normalized_codex_resume_target};
@@ -64,6 +66,12 @@ pub struct WindowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
 }
+
+/// Exclusive claim on the saved session, released when the process exits.
+///
+/// Only the holder restores or saves, so a second instance cannot replace the
+/// saved tabs with its own.
+pub struct SessionOwner(#[allow(dead_code)] File);
 
 /// Persisted snapshot of all open windows at the time of save.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -117,6 +125,39 @@ impl Session {
             p.push("session.json");
             p
         })
+    }
+
+    /// Claim the saved session for this process. `None` while another instance
+    /// holds it, or when the lock file cannot be opened.
+    pub fn claim() -> Option<SessionOwner> {
+        Self::claim_in(&Self::path()?)
+    }
+
+    fn claim_in(dir: &Path) -> Option<SessionOwner> {
+        let lock = || -> io::Result<File> {
+            fs::create_dir_all(dir)?;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join("session.lock"))?;
+            // SAFETY: the descriptor stays open for the duration of the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(file)
+        };
+        match lock() {
+            Ok(file) => Some(SessionOwner(file)),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                info!("Another instance owns the saved session; this one will not save it");
+                None
+            },
+            Err(err) => {
+                warn!("Could not lock the saved session, not restoring or saving it: {err}");
+                None
+            },
+        }
     }
 
     /// Load the persisted session, if any. Returns `None` if no session file
@@ -474,6 +515,23 @@ fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_session_has_one_owner_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Session::claim_in(dir.path()).expect("first claim");
+        assert!(Session::claim_in(dir.path()).is_none(), "second claim while held");
+
+        drop(owner);
+        // A child forked by a parallel test holds the descriptor until it execs.
+        let reclaimed = (0..50).any(|_| {
+            Session::claim_in(dir.path()).is_some() || {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(reclaimed, "claim is released with its holder");
+    }
 
     /// One guard tick: `tabs` are (shell pid, live resume command); returns the
     /// command each open tab would save.

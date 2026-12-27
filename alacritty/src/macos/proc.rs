@@ -4,7 +4,7 @@ use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::raw::{c_int, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Error during working directory retrieval.
 #[derive(Debug)]
@@ -114,6 +114,27 @@ pub fn list_descendants(parent_pid: c_int, max_depth: usize) -> Vec<c_int> {
     }
 
     descendants
+}
+
+/// PID of the shell behind a PTY child.
+///
+/// Without a `terminal.shell` override the PTY child is the root-owned
+/// `/usr/bin/login`, which forks the shell and waits on it. Close confirmation,
+/// activity polling and session seeds need the shell itself.
+pub fn shell_pid(pty_child: c_int) -> c_int {
+    resolve_shell_pid(pty_child, pid_path(pty_child).as_deref(), || list_children(pty_child))
+}
+
+fn resolve_shell_pid(
+    pty_child: c_int,
+    path: Option<&Path>,
+    children: impl FnOnce() -> Vec<c_int>,
+) -> c_int {
+    if path != Some(Path::new("/usr/bin/login")) {
+        return pty_child;
+    }
+    // Until `login` has forked there is nothing better to report.
+    children().first().copied().unwrap_or(pty_child)
 }
 
 /// Return the full filesystem path of the binary backing `pid`, resolving
@@ -499,6 +520,15 @@ pub(crate) mod tests {
     use std::io::{BufRead, Write};
     use std::path::Path;
     use std::{env, process};
+
+    #[test]
+    fn shell_pid_looks_past_the_login_wrapper_only() {
+        let login = Some(Path::new("/usr/bin/login"));
+        assert_eq!(resolve_shell_pid(10, login, || vec![11]), 11);
+        assert_eq!(resolve_shell_pid(10, login, Vec::new), 10);
+        assert_eq!(resolve_shell_pid(10, Some(Path::new("/bin/zsh")), || vec![11]), 10);
+        assert_eq!(resolve_shell_pid(10, None, || vec![11]), 10);
+    }
 
     pub(crate) fn spawn_test_executable(path: &Path, rollout: Option<&Path>) -> process::Child {
         copy_test_executable(path);

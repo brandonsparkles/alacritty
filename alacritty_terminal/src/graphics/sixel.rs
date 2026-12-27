@@ -263,8 +263,12 @@ pub struct Parser {
     /// Current picture height.
     height: usize,
 
-    /// Current picture pixels.
+    /// Current picture pixels, in rows of `stride` cells.
     pixels: Vec<ColorRegister>,
+
+    /// Allocated row length of `pixels`, at least `width`. Cells past `width`
+    /// hold the background color.
+    stride: usize,
 
     /// Indicates the register color for empty pixels.
     background: ColorRegister,
@@ -404,33 +408,35 @@ impl Parser {
         if self.pixels.is_empty() {
             self.width = width;
             self.height = height;
+            self.stride = width;
             self.pixels = vec![self.background; width * height];
             return Ok(());
         }
 
-        // If current width is big enough, we only need to add more pixels
-        // after the current buffer.
-        if self.width >= width {
-            self.pixels.resize(height * self.width, self.background);
+        let width = max(self.width, width);
+        let height = max(self.height, height);
+
+        // If the rows are long enough, we only need to add more pixels after
+        // the current buffer.
+        if self.stride >= width {
+            self.pixels.resize(height * self.stride, self.background);
+            self.width = width;
             self.height = height;
             return Ok(());
         }
 
-        // At this point, we know that the new width is greater than the
-        // current one, so we have to extend the buffer and move the rows to
-        // their new positions.
-        let height = usize::max(height, self.height);
+        // At this point the rows are too short, so they have to move. At least
+        // doubling them keeps the total work linear in the image size, however
+        // many times the data widens the picture by a single column.
+        let stride = max(width, (self.stride * 2).min(MAX_GRAPHIC_DIMENSIONS[0]));
+        let mut pixels = vec![self.background; height * stride];
 
-        self.pixels.resize(height * width, self.background);
-
-        for y in (0..self.height).rev() {
-            for x in (0..self.width).rev() {
-                let old = y * self.width + x;
-                let new = y * width + x;
-                self.pixels.swap(old, new);
-            }
+        for (old, new) in self.pixels.chunks(self.stride).zip(pixels.chunks_mut(stride)) {
+            new[..self.stride].copy_from_slice(old);
         }
 
+        self.pixels = pixels;
+        self.stride = stride;
         self.width = width;
         self.height = height;
         Ok(())
@@ -450,7 +456,7 @@ impl Parser {
         self.ensure_size(self.x + repeat, self.y + sixel.height())?;
 
         if sixel.0 != 0 {
-            let mut index = self.width * self.y + self.x;
+            let mut index = self.stride * self.y + self.x;
             for dot in sixel.dots() {
                 if dot {
                     for pixel in &mut self.pixels[index..index + repeat] {
@@ -458,7 +464,7 @@ impl Parser {
                     }
                 }
 
-                index += self.width;
+                index += self.stride;
             }
         }
 
@@ -479,11 +485,14 @@ impl Parser {
             self.color_registers.len()
         );
 
-        let mut rgba_pixels = Vec::with_capacity(self.pixels.len() * 4);
+        let mut rgba_pixels = Vec::with_capacity(self.width * self.height * 4);
 
         let mut is_opaque = true;
 
-        for &register in &self.pixels {
+        // `chunks` rejects a zero size, and an image without data has no stride.
+        let rows = self.pixels.chunks(max(self.stride, 1));
+
+        for &register in rows.flat_map(|row| &row[..self.width]) {
             let pixel = {
                 if register == REG_TRANSPARENT {
                     is_opaque = false;
@@ -718,9 +727,9 @@ mod tests {
 
         assert_eq!(parser.width, WIDTH + 5);
         assert_eq!(parser.height, HEIGHT + 10);
-        assert_eq!(parser.pixels.len(), (WIDTH + 5) * (HEIGHT + 10));
+        assert_eq!(parser.pixels.len(), parser.stride * (HEIGHT + 10));
 
-        for (n, row) in parser.pixels.chunks(WIDTH + 5).enumerate() {
+        for (n, row) in parser.pixels.chunks(parser.stride).enumerate() {
             if n < HEIGHT {
                 assert!(row[..WIDTH].iter().all(|pixel| *pixel == ColorRegister(n as u16)));
                 assert!(row[WIDTH..].iter().all(|pixel| *pixel == REG_TRANSPARENT));
@@ -731,6 +740,56 @@ mod tests {
 
         let graphics = parser.finish()?.0;
         assert!(!graphics.is_opaque);
+        assert_eq!(graphics.pixels.len(), (WIDTH + 5) * (HEIGHT + 10) * 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn widen_one_column_at_a_time() -> Result<(), Error> {
+        let mut parser = Parser { background: REG_TRANSPARENT, ..Parser::default() };
+        init_color_registers(&mut parser);
+
+        // A tall picture one column wide, then a row of single sixels, each of
+        // which widens it. Moving every cell on every column would take about
+        // 3.4e10 swaps here.
+        for _ in 0..681 {
+            put_bytes!(parser, "~-");
+        }
+        put_bytes!(parser, "#1");
+        for _ in 0..MAX_GRAPHIC_DIMENSIONS[0] {
+            parser.put(b'@')?;
+        }
+
+        assert_eq!(parser.width, MAX_GRAPHIC_DIMENSIONS[0]);
+        assert_eq!(parser.height, 681 * 6 + 1);
+        assert_eq!(parser.stride, MAX_GRAPHIC_DIMENSIONS[0]);
+
+        let graphics = parser.finish()?.0;
+        let row = graphics.width * 4;
+        let last = &graphics.pixels[681 * 6 * row..];
+        assert_eq!(last.len(), row);
+        assert!(last.chunks(4).all(|pixel| pixel == [51, 51, 204, 255]));
+        // The first column keeps its sixels and the rest above stays clear.
+        assert_eq!(graphics.pixels[..8], [0, 0, 0, 255, 0, 0, 0, 0]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn crop_spare_row_capacity() -> Result<(), Error> {
+        let mut parser = Parser { background: REG_TRANSPARENT, ..Parser::default() };
+        init_color_registers(&mut parser);
+
+        // Three single columns: the rows are allocated four cells long.
+        put_bytes!(parser, "#1@@@");
+
+        assert_eq!((parser.width, parser.stride), (3, 4));
+
+        let graphics = parser.finish()?.0;
+        assert_eq!((graphics.width, graphics.height), (3, 1));
+        assert_eq!(graphics.pixels, [51, 51, 204, 255].repeat(3));
+        assert!(graphics.is_opaque);
 
         Ok(())
     }

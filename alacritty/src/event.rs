@@ -100,6 +100,10 @@ pub struct Processor {
     global_ipc_options: ParsedOptions,
     cli_options: CliOptions,
     config: Rc<UiConfig>,
+    /// Held by the one instance that restores and saves the session (macOS).
+    /// `None` for one-off CLI launches and while another instance holds it.
+    #[cfg(target_os = "macos")]
+    session_owner: Option<crate::session::SessionOwner>,
     /// Window currently hosting the periodic session-save timer (macOS).
     #[cfg(target_os = "macos")]
     session_save_host: Option<WindowId>,
@@ -204,6 +208,18 @@ fn next_focus_state(
     }
 }
 
+/// The part of pasted or committed text that belongs in a tab title.
+///
+/// An unbracketed escape sequence comes from a `chars` key binding and is
+/// terminal input, so none of it is title text.
+#[cfg(target_os = "macos")]
+fn rename_paste_text(text: &str, bracketed: bool) -> String {
+    if !bracketed && text.starts_with('\x1b') {
+        return String::new();
+    }
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// How long `save_session` may stay suppressed by a pending restore before the
 /// suppression is logged (spk-e2cc50347b54). A real restore replay finishes in
 /// seconds, so a skip that outlives this bound means the pending counter is
@@ -233,6 +249,15 @@ impl Processor {
         let proxy = event_loop.create_proxy();
         let scheduler = Scheduler::new(proxy.clone());
         let initial_window_options = Some(cli_options.window_options.clone());
+
+        // A one-off command neither restores nor overwrites the saved session.
+        #[cfg(target_os = "macos")]
+        let session_owner =
+            if !cli_options.daemon && Self::cli_overrides_restore(&cli_options.window_options) {
+                None
+            } else {
+                crate::session::Session::claim()
+            };
 
         // Disable all device events, since we don't care about them.
         event_loop.listen_device_events(DeviceEvents::Never);
@@ -270,6 +295,8 @@ impl Processor {
             global_ipc_options: Default::default(),
             config_monitor,
             #[cfg(target_os = "macos")]
+            session_owner,
+            #[cfg(target_os = "macos")]
             session_save_host: None,
             #[cfg(target_os = "macos")]
             session_restore_pending: 0,
@@ -303,15 +330,14 @@ impl Processor {
         event_loop: &ActiveEventLoop,
         window_options: WindowOptions,
     ) -> Result<(), Box<dyn Error>> {
-        // macOS: if a session was saved on the previous run, restore it
-        // (unless the CLI explicitly specified a command/cwd/title that
-        // should win over restoration).
+        // macOS: if a session was saved on the previous run, restore it. Only
+        // the session owner does: a command/cwd/title on the CLI should win over
+        // restoration, and a second instance must not duplicate the first.
         #[cfg(target_os = "macos")]
-        let restore = if Self::cli_overrides_restore(&window_options) {
-            None
-        } else {
-            crate::session::Session::load(&self.config.ai_resume)
-        };
+        let restore = self
+            .session_owner
+            .as_ref()
+            .and_then(|_| crate::session::Session::load(&self.config.ai_resume));
 
         #[cfg(target_os = "macos")]
         let restore_tabbing_id = restore
@@ -406,6 +432,9 @@ impl Processor {
     /// loop never blocks on them.
     #[cfg(target_os = "macos")]
     fn save_session(&self) {
+        if self.session_owner.is_none() {
+            return;
+        }
         if self.session_restore_pending > 0 {
             // spk-e2cc50347b54: a counter that never reaches zero silently
             // froze session.json for the app lifetime (spk-71339950e02a), so
@@ -500,9 +529,9 @@ impl Processor {
     /// whenever `BudgetConfig::tracking_active`, independent of lockout.
     #[cfg(target_os = "macos")]
     fn budget_track_tick(&mut self, cfg: &crate::config::budget::BudgetConfig) {
-        // The daemon shares this state (Arc<Mutex>), so its
-        // courtesy/extension grants are already visible here —
-        // no per-tick disk re-read is needed.
+        // The daemon shares this state (Arc<Mutex>), so its courtesy/extension
+        // grants are already visible here. The re-read below is for the usage
+        // and grants of other instances.
         let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
 
         let any_focused = self.any_window_focused();
@@ -524,9 +553,17 @@ impl Processor {
         // Tick the counter while we're visible AND useful —
         // i.e. Active or InGrace. Hidden state does NOT count
         // (alacritty is not in front of the user).
-        let counts =
-            matches!(self.app_focus_state, AppFocusState::Active | AppFocusState::InGrace(_));
         let before = budget.clone();
+        let own_active = budget.active_seconds;
+        budget.sync_from_disk(cfg);
+        // Another instance counting this second already covers our grace, so
+        // switching between instances does not bill the same second twice.
+        let counted_elsewhere = budget.active_seconds > own_active;
+        let counts = match self.app_focus_state {
+            AppFocusState::Active => true,
+            AppFocusState::InGrace(_) => !counted_elsewhere,
+            AppFocusState::Hidden => false,
+        };
         if counts {
             budget.tick(cfg, 1);
         } else {
@@ -2133,7 +2170,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     fn confirm_close_if_busy(&mut self) -> bool {
         // Only prompt if a foreground subprocess (other than the shell) is running.
         let fpgid = unsafe { libc::tcgetpgrp(self.master_fd) };
-        if fpgid <= 0 || fpgid as u32 == self.shell_pid {
+        if fpgid <= 0 || fpgid == crate::macos::proc::shell_pid(self.shell_pid as i32) {
             return true;
         }
         let detail = "A process is still running in this terminal. Closing will \
@@ -2330,6 +2367,14 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
             }
         } else if self.inline_search_state.char_pending {
             self.inline_search_input(text);
+        } else if self.rename_tab_active() {
+            // Nothing may reach the PTY while the rename prompt is open.
+            #[cfg(target_os = "macos")]
+            {
+                // One refresh for the whole text, a paste can be large.
+                self.rename_tab_state.input.push_str(&rename_paste_text(text, bracketed));
+                self.refresh_rename_tab_preview();
+            }
         } else if bracketed && self.terminal().mode().contains(TermMode::BRACKETED_PASTE) {
             self.on_terminal_input_start();
 
@@ -2881,7 +2926,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
             self.ctx.display.tab_poll_ticks_occluded = 0;
         }
 
-        let shell_pid = self.ctx.shell_pid as i32;
+        let shell_pid = crate::macos::proc::shell_pid(self.ctx.shell_pid as i32);
         let children = crate::macos::proc::list_descendants(shell_pid, 4);
         let root_is_command = crate::macos::proc::pid_path(shell_pid)
             .and_then(|path| path.file_name().map(|name| name.to_owned()))
@@ -3286,7 +3331,15 @@ fn hide_app() {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{AppFocusState, next_focus_state, session_skip_warning_due};
+    use super::{AppFocusState, next_focus_state, rename_paste_text, session_skip_warning_due};
+
+    #[test]
+    fn rename_takes_pasted_text_without_control_input() {
+        assert_eq!(rename_paste_text("build\r\nlogs\t", true), "buildlogs");
+        assert_eq!(rename_paste_text("é", false), "é");
+        assert_eq!(rename_paste_text("\x1bb", false), "");
+        assert_eq!(rename_paste_text("\x1b[31mred", true), "[31mred");
+    }
 
     // Helper: an Instant some seconds in the past.
     fn past(secs: u64) -> Instant {

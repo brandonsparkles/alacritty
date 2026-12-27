@@ -523,7 +523,8 @@ pub struct Display {
     #[cfg(target_os = "macos")]
     pub budget_unlock_seconds: u64,
 
-    /// Last shell-provided title (from OSC 0/2). Tracked separately from
+    /// Last shell-provided title (from OSC 0/2), starting as the configured
+    /// or `--title` window title. Tracked separately from
     /// the NSWindow title because we compose `prefix + shell_title` and
     /// push the result back via `window.set_title()` — reading
     /// `window.title()` directly would re-prefix our own output on the
@@ -657,6 +658,11 @@ impl Display {
             info!("Failed to disable vsync: {err}");
         }
 
+        // Base for the activity prefix until a shell title replaces it. It is
+        // never replaced for `--title` or `dynamic_title = false` windows.
+        #[cfg(target_os = "macos")]
+        let shell_title = window.title().to_owned();
+
         Ok(Self {
             context: ManuallyDrop::new(context),
             visual_bell: VisualBell::from(&config.bell),
@@ -697,7 +703,7 @@ impl Display {
             #[cfg(target_os = "macos")]
             budget_unlock_seconds: 0,
             #[cfg(target_os = "macos")]
-            shell_title: String::new(),
+            shell_title,
         })
     }
 

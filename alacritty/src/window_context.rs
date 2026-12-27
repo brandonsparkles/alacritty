@@ -339,6 +339,13 @@ impl WindowContext {
             && (!self.config.window.dynamic_title
                 || self.display.window.title() == old_config.window.identity.title)
         {
+            // Move the prefix base too, or the next activity tick restores the old title.
+            #[cfg(target_os = "macos")]
+            {
+                self.display.shell_title.clone_from(&self.config.window.identity.title);
+                self.display.apply_tab_title();
+            }
+            #[cfg(not(target_os = "macos"))]
             self.display.window.set_title(self.config.window.identity.title.clone());
         }
 
@@ -545,7 +552,7 @@ impl WindowContext {
             self.display.tab_user_title.clone()
         };
         crate::session::WindowSeed {
-            shell_pid: self.shell_pid as i32,
+            shell_pid: crate::macos::proc::shell_pid(self.shell_pid as i32),
             tab_title,
             codex_session_id: self
                 .terminal
