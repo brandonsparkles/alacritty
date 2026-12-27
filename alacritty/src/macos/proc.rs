@@ -236,39 +236,24 @@ fn process_args(pid: c_int) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Split a `KERN_PROCARGS2` buffer into `argc` and the NUL-terminated fields
+/// after the saved executable path: `argc` arguments, then the environment.
+fn procargs_fields(buf: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]>)> {
+    let (argc, rest) = buf.split_first_chunk::<{ mem::size_of::<c_int>() }>()?;
+    let argc = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
+    // The saved executable path and its NUL padding precede argv.
+    let rest = &rest[rest.iter().position(|&byte| byte == 0)?..];
+    let rest = &rest[rest.iter().position(|&byte| byte != 0)?..];
+    // One field per NUL: an empty argument is a field of its own.
+    Some((argc, rest.split(|&byte| byte == 0)))
+}
+
 /// Return the process argv, excluding the environment and saved executable path.
 pub fn argv(pid: c_int) -> Option<Vec<String>> {
     let buf = process_args(pid)?;
-    let argc = c_int::from_ne_bytes(buf[..std::mem::size_of::<c_int>()].try_into().ok()?);
-    let argc = usize::try_from(argc).ok()?;
-    if argc == 0 {
-        return None;
-    }
-
-    let mut idx = std::mem::size_of::<c_int>();
-    while idx < buf.len() && buf[idx] != 0 {
-        idx += 1;
-    }
-    while idx < buf.len() && buf[idx] == 0 {
-        idx += 1;
-    }
-
-    let mut args = Vec::with_capacity(argc);
-    for _ in 0..argc {
-        if idx >= buf.len() {
-            break;
-        }
-        let start = idx;
-        while idx < buf.len() && buf[idx] != 0 {
-            idx += 1;
-        }
-        if idx > start {
-            args.push(String::from_utf8_lossy(&buf[start..idx]).into_owned());
-        }
-        while idx < buf.len() && buf[idx] == 0 {
-            idx += 1;
-        }
-    }
+    let (argc, fields) = procargs_fields(&buf)?;
+    let args: Vec<String> =
+        fields.take(argc).map(|field| String::from_utf8_lossy(field).into_owned()).collect();
 
     (!args.is_empty()).then_some(args)
 }
@@ -276,14 +261,9 @@ pub fn argv(pid: c_int) -> Option<Vec<String>> {
 /// Return one variable from the environment `pid` was started with.
 pub fn env_var(pid: c_int, name: &str) -> Option<String> {
     let buf = process_args(pid)?;
-    let (argc, rest) = buf.split_first_chunk::<{ mem::size_of::<c_int>() }>()?;
-    let argc = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
-    // The saved executable path and its NUL padding precede argv.
-    let rest = &rest[rest.iter().position(|&byte| byte == 0)?..];
-    let rest = &rest[rest.iter().position(|&byte| byte != 0)?..];
-    // One NUL-terminated field per argument (possibly empty), then the
-    // environment, which ends at the first empty field.
-    rest.split(|&byte| byte == 0)
+    let (argc, fields) = procargs_fields(&buf)?;
+    // The environment ends at the first empty field.
+    fields
         .skip(argc)
         .take_while(|field| !field.is_empty())
         .find_map(|field| field.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
@@ -622,7 +602,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn env_var_reads_one_variable_past_empty_arguments() {
+    fn argv_and_env_var_keep_empty_arguments() {
         let mut child = process::Command::new(env::current_exe().unwrap())
             .args(["--exact", "macos::proc::tests::executable_removal_child", "--ignored", ""])
             .arg("--nocapture")
@@ -639,11 +619,23 @@ pub(crate) mod tests {
         let pid = child.id() as i32;
         let value = super::env_var(pid, "ALACRITTY_TEST_ENV_VAR");
         let prefix = super::env_var(pid, "ALACRITTY_TEST_ENV");
+        let args = super::argv(pid).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(ready, "fixture exited early");
         assert_eq!(value.as_deref(), Some("a=b c"));
         assert_eq!(prefix, None);
+        // No environment entry is read as an argument.
+        assert_eq!(
+            args[1..],
+            [
+                "--exact",
+                "macos::proc::tests::executable_removal_child",
+                "--ignored",
+                "",
+                "--nocapture"
+            ]
+        );
     }
 
     #[test]
