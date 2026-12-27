@@ -10,8 +10,10 @@
 //! turned out to be a footgun — macOS wipes that directory after a
 //! crash-loop, so an unrelated SIGABRT could erase a perfectly good session.
 //! We now persist outside of macOS-managed state and implement the opt-out
-//! ourselves: holding Shift at launch (see [`should_clear_on_launch`] in
-//! `main.rs`) clears the saved session before [`Session::load`] runs.
+//! ourselves: holding Shift at launch (see [`should_clear_session_on_launch`] in
+//! `main.rs`) clears the saved session before [`Session::load`] runs. Only the
+//! instance holding the `session.lock` flock clears, restores or saves it;
+//! `Processor::discard_saved_session` checks `session_owner` before clearing.
 //!
 //! On launch, if the file exists *and* no command/working-directory was
 //! supplied on the CLI, [`Session::load`] returns the recorded state which

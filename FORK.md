@@ -180,7 +180,8 @@ terminal_title = ["activity", "thread-name", "project-name", "app-name", "sessio
 ```
 
 Alacritty hides the trailing Codex app name and ID. It checks open rollout
-files for the ID, including rollouts held by the shared daemon. A fresh chat
+files for the ID, including rollouts held by the managed daemon of the stock
+login or of any cdx account. A fresh chat
 without a rollout restores as a shell. Custom layouts can change the visible
 fields while keeping the Codex app name and session ID as the last two items.
 
