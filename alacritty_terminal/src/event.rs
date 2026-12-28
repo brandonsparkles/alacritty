@@ -52,6 +52,10 @@ pub enum Event {
     #[cfg(target_os = "macos")]
     ProgramStatus(Option<crate::term::program_status::ProgramStatus>),
 
+    /// A report repeated the current status, possibly from a different job.
+    #[cfg(target_os = "macos")]
+    ProgramStatusRepeated,
+
     /// The reporting program returned to its shell without clearing its status.
     #[cfg(target_os = "macos")]
     ProgramStatusReleased,
@@ -81,6 +85,8 @@ impl Debug for Event {
             Event::Wakeup => write!(f, "Wakeup"),
             #[cfg(target_os = "macos")]
             Event::ProgramStatus(state) => write!(f, "ProgramStatus({state:?})"),
+            #[cfg(target_os = "macos")]
+            Event::ProgramStatusRepeated => write!(f, "ProgramStatusRepeated"),
             #[cfg(target_os = "macos")]
             Event::ProgramStatusReleased => write!(f, "ProgramStatusReleased"),
             Event::Bell => write!(f, "Bell"),

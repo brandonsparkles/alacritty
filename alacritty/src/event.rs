@@ -2902,6 +2902,24 @@ fn is_idle_shell_process(name: &str) -> bool {
     )
 }
 
+/// Foreground process group of the PTY, when it can be read.
+#[cfg(target_os = "macos")]
+fn foreground_group(master_fd: RawFd) -> Option<libc::pid_t> {
+    Some(unsafe { libc::tcgetpgrp(master_fd) }).filter(|group| *group > 0)
+}
+
+/// Whether the job which reported a program status is known to have exited.
+///
+/// The shell's own group proves nothing, since wrapped agents can share it, and only `ESRCH` means
+/// the group is gone. Everything else keeps the status while the shell has descendants.
+#[cfg(target_os = "macos")]
+fn reporter_exited(group: libc::pid_t, shell_group: libc::pid_t) -> bool {
+    shell_group > 0
+        && group != shell_group
+        && unsafe { libc::kill(-group, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
     /// Poll shell descendants and reflect activity in the native macOS tab title.
     ///
@@ -2910,7 +2928,8 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
     ///   - direct command root or any descendant     -> `Working` (square spinner)
     ///
     /// Bell-triggered `NeedsAttention` (set by `TerminalEvent::Bell`) is sticky
-    /// until focus gain. A root OSC 7501 report supersedes the process heuristic.
+    /// until focus gain. A root OSC 7501 report supersedes the process heuristic
+    /// until the job that sent it exits.
     ///
     /// We use descendants of the shell, not the TTY's foreground process group.
     /// Some TUIs (codex/claude/copilot) run through wrappers or share their
@@ -2950,10 +2969,14 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
             .and_then(|name| name.to_str().map(str::to_owned))
             .is_some_and(|name| !is_idle_shell_process(&name));
         let running = root_is_command || !children.is_empty();
-        let next = if self.ctx.display.tab_program_managed && running {
+        let reporter_gone = self.ctx.display.tab_program_group.is_some_and(|group| {
+            reporter_exited(group, unsafe { libc::getpgid(shell_pid) })
+        });
+        let next = if self.ctx.display.tab_program_managed && running && !reporter_gone {
             self.ctx.display.tab_activity
         } else if self.ctx.display.tab_program_managed {
-            // A crashed TUI may never send clear. Release ownership once its shell is alone.
+            // A crashed TUI may never send clear. Release ownership once its job is gone or
+            // its shell is alone.
             self.ctx.terminal.release_program_status();
             return;
         } else if running {
@@ -3043,6 +3066,8 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         let next = status
                             .map_or(TabActivity::Idle, |s| TabActivity::from_program(s, focused));
                         self.ctx.display.tab_program_managed = status.is_some();
+                        self.ctx.display.tab_program_group =
+                            status.and_then(|_| foreground_group(self.ctx.master_fd));
                         self.ctx.display.tab_activity = next;
                         self.ctx.display.apply_tab_title();
                         // A queued completion may already have been superseded by resumed work.
@@ -3057,10 +3082,15 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         }
                     },
                     #[cfg(target_os = "macos")]
+                    TerminalEvent::ProgramStatusRepeated => {
+                        self.ctx.display.tab_program_group = foreground_group(self.ctx.master_fd);
+                    },
+                    #[cfg(target_os = "macos")]
                     TerminalEvent::ProgramStatusReleased => {
                         use crate::display::TabActivity;
 
                         self.ctx.display.tab_program_managed = false;
+                        self.ctx.display.tab_program_group = None;
                         if !self.ctx.display.tab_activity.is_unread() {
                             self.ctx.display.tab_activity = TabActivity::Idle;
                             self.ctx.display.apply_tab_title();
@@ -3348,7 +3378,28 @@ fn hide_app() {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{AppFocusState, next_focus_state, rename_paste_text, session_skip_warning_due};
+    use super::{
+        AppFocusState, next_focus_state, rename_paste_text, reporter_exited,
+        session_skip_warning_due,
+    };
+
+    #[test]
+    fn only_a_vanished_job_outside_the_shell_group_counts_as_an_exited_reporter() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let shell_group = unsafe { libc::getpgrp() };
+        let mut job = Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+        let group = job.id() as libc::pid_t;
+        assert!(!reporter_exited(group, shell_group));
+
+        job.kill().unwrap();
+        job.wait().unwrap();
+        assert!(reporter_exited(group, shell_group));
+        // A wrapped agent shares the shell's group, and an unreadable shell group proves nothing.
+        assert!(!reporter_exited(group, group));
+        assert!(!reporter_exited(group, -1));
+    }
 
     #[test]
     fn rename_takes_pasted_text_without_control_input() {

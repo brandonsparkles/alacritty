@@ -1113,6 +1113,8 @@ impl<T: EventListener> Term<T> {
         if self.program_status != status {
             self.program_status = status;
             self.event_proxy.send_event(Event::ProgramStatus(status));
+        } else if status.is_some() {
+            self.event_proxy.send_event(Event::ProgramStatusRepeated);
         }
     }
 }
@@ -2705,6 +2707,23 @@ mod tests {
         };
         assert_eq!(text, "é");
         assert_eq!(reply(text), "\x1b]52;c;w6k=\x07");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn repeated_program_status_is_announced_without_a_state_change() {
+        let mut term = Term::new(Config::default(), &TermSize::new(80, 24), Capture::default());
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        let report = b"\x1b]7501;state=working:app=codex\x07";
+        parser.advance(&mut term, report);
+        parser.advance(&mut term, report);
+        parser.advance(&mut term, b"\x1b]7501;state=clear\x07\x1b]7501;state=clear\x07");
+        let events = term.event_proxy.0.borrow();
+        assert!(matches!(events.as_slice(), [
+            Event::ProgramStatus(Some(_)),
+            Event::ProgramStatusRepeated,
+            Event::ProgramStatus(None)
+        ]));
     }
 
     #[cfg(target_os = "macos")]

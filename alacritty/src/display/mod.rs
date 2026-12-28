@@ -511,6 +511,10 @@ pub struct Display {
     #[cfg(target_os = "macos")]
     pub tab_program_managed: bool,
 
+    /// PTY foreground process group at the last OSC 7501 report.
+    #[cfg(target_os = "macos")]
+    pub tab_program_group: Option<i32>,
+
     /// `true` while the daily-usage budget block is in effect. Set by the
     /// budget tick on Processor; read by the input handler (to filter
     /// keystrokes) and the tab-title composer (to prepend the 🔒 prefix).
@@ -698,6 +702,8 @@ impl Display {
             tab_poll_ticks_occluded: 0,
             #[cfg(target_os = "macos")]
             tab_program_managed: false,
+            #[cfg(target_os = "macos")]
+            tab_program_group: None,
             #[cfg(target_os = "macos")]
             budget_blocked: false,
             #[cfg(target_os = "macos")]
