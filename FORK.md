@@ -203,7 +203,8 @@ that marker doesn't match `git HEAD`). Manual fallback:
 cd ~/Projects/alacritty
 cargo build --release -p alacritty
 tic -x -e alacritty-sixel -o "$HOME/.terminfo" extra/alacritty.info
-cp target/release/alacritty /Applications/Alacritty.app/Contents/MacOS/alacritty
+cp target/release/alacritty /Applications/Alacritty.app/Contents/MacOS/alacritty.new
+mv -f /Applications/Alacritty.app/Contents/MacOS/alacritty.new /Applications/Alacritty.app/Contents/MacOS/alacritty
 SIGNING_IDENTITY="${SPARKLES_LOCAL_CODESIGN_IDENTITY:-Brandon Lind Code 2}"
 echo "$(git rev-parse HEAD)" > /Applications/Alacritty.app/Contents/MacOS/.fork-sha
 codesign --force --deep --sign "$SIGNING_IDENTITY" /Applications/Alacritty.app
